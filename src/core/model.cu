@@ -3,6 +3,7 @@
 #include "core/model.cuh"
 
 #include "core/bf16.cuh"
+#include "core/format.cuh"
 
 #include <cmath>
 
@@ -12,12 +13,6 @@ namespace {
 constexpr uint32_t build_threads = 1024;
 constexpr uint32_t histogram_threads = 256;
 constexpr uint32_t histogram_max_blocks = 4096;
-
-__device__ __forceinline__ void require(bool condition) {
-    if (!condition) {
-        __trap();
-    }
-}
 
 template <class V> __device__ __forceinline__ bool better(V a, uint32_t ai, V b, uint32_t bi) {
     return a > b || (a == b && ai < bi);
