@@ -10,14 +10,18 @@ set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_EXTENSIONS OFF)
 
-add_library(retransmit_core INTERFACE)
-target_include_directories(retransmit_core INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+add_library(retransmit_core STATIC src/core/model.cu)
+target_include_directories(retransmit_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 enable_testing()
 
 add_executable(retransmit_bf16_test tests/core/bf16_test.cu)
 target_link_libraries(retransmit_bf16_test PRIVATE retransmit_core)
 add_test(NAME bf16 COMMAND retransmit_bf16_test)
+
+add_executable(retransmit_model_test tests/core/model_test.cu)
+target_link_libraries(retransmit_model_test PRIVATE retransmit_core)
+add_test(NAME model COMMAND retransmit_model_test)
 
 add_executable(retransmit_bf16_host_call EXCLUDE_FROM_ALL tests/core/bf16_host_call.cu)
 target_link_libraries(retransmit_bf16_host_call PRIVATE retransmit_core)
