@@ -13,6 +13,26 @@ set(CMAKE_CUDA_EXTENSIONS OFF)
 add_library(retransmit_core STATIC src/core/model.cu src/core/encoder.cu)
 target_include_directories(retransmit_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
+# Kernels derived from llama.cpp are compiled against its ggml CUDA headers, pinned to b12900.
+set(RETRANSMIT_LLAMA_CPP_DIR "" CACHE PATH "llama.cpp b12900 source tree")
+set(upstream_mmvf "${RETRANSMIT_LLAMA_CPP_DIR}/ggml/src/ggml-cuda/mmvf.cu")
+if (NOT EXISTS "${upstream_mmvf}")
+    message(FATAL_ERROR "RETRANSMIT_LLAMA_CPP_DIR must point to a llama.cpp b12900 source tree")
+endif()
+file(SHA256 "${upstream_mmvf}" upstream_mmvf_sha256)
+if (NOT upstream_mmvf_sha256 STREQUAL "400c96bfa0fc2a039f9b3fcf5b63cb2824bf3ba91eafdba39873b9dccd712d70")
+    message(FATAL_ERROR "unexpected ggml-cuda/mmvf.cu: ${upstream_mmvf_sha256}")
+endif()
+set(ggml_include_dirs "${RETRANSMIT_LLAMA_CPP_DIR}/ggml/include" "${RETRANSMIT_LLAMA_CPP_DIR}/ggml/src"
+                      "${RETRANSMIT_LLAMA_CPP_DIR}/ggml/src/ggml-cuda")
+# Compiler options of the ggml CUDA backend that change generated code for these kernels.
+set(ggml_cuda_options --use_fast_math --extended-lambda)
+
+add_library(retransmit_kernels STATIC src/kernels/mul_mat_vec.cu)
+target_include_directories(retransmit_kernels PUBLIC ${ggml_include_dirs})
+target_link_libraries(retransmit_kernels PUBLIC retransmit_core)
+target_compile_options(retransmit_kernels PRIVATE ${ggml_cuda_options})
+
 enable_testing()
 
 add_executable(retransmit_bf16_test tests/core/bf16_test.cu)
@@ -26,6 +46,23 @@ add_test(NAME model COMMAND retransmit_model_test)
 add_executable(retransmit_codec_test tests/core/codec_test.cu)
 target_link_libraries(retransmit_codec_test PRIVATE retransmit_core)
 add_test(NAME codec COMMAND retransmit_codec_test)
+
+# The original kernel for the tests: mmvf.cu up to its host-side launch code, unmodified.
+file(READ "${upstream_mmvf}" upstream_mmvf_text)
+string(FIND "${upstream_mmvf_text}"
+       "template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false, typename T_y = float>\nstatic void mul_mat_vec_f_switch_fusion("
+       upstream_mmvf_end)
+if (upstream_mmvf_end EQUAL -1)
+    message(FATAL_ERROR "ggml-cuda/mmvf.cu: end of the original kernel not found")
+endif()
+string(SUBSTRING "${upstream_mmvf_text}" 0 ${upstream_mmvf_end} upstream_mmvf_kernel)
+file(WRITE "${CMAKE_BINARY_DIR}/generated/upstream_mmvf_kernel.cuh" "${upstream_mmvf_kernel}")
+
+add_executable(retransmit_mul_mat_vec_test tests/kernels/mul_mat_vec_test.cu)
+target_include_directories(retransmit_mul_mat_vec_test PRIVATE "${CMAKE_BINARY_DIR}/generated")
+target_link_libraries(retransmit_mul_mat_vec_test PRIVATE retransmit_kernels)
+target_compile_options(retransmit_mul_mat_vec_test PRIVATE ${ggml_cuda_options})
+add_test(NAME mul_mat_vec COMMAND retransmit_mul_mat_vec_test)
 
 add_executable(retransmit_bf16_host_call EXCLUDE_FROM_ALL tests/core/bf16_host_call.cu)
 target_link_libraries(retransmit_bf16_host_call PRIVATE retransmit_core)
