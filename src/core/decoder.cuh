@@ -88,11 +88,14 @@ __device__ __forceinline__ uint32_t decode_terminal_bits(stream_reader & r, cons
                                   : bf16_pair_exponent_bits(seed - dictionary_size);
 }
 
+__device__ __forceinline__ uint32_t decode_pair_exponent_bits(stream_reader & r, const lut_entry * lut, bool last) {
+    return last ? decode_terminal_bits(r, lut) : decode_exponent_bits(r, lut);
+}
+
 // BF16 bits of the pair at col2 in the lane's stream, first weight in the low half.
 __device__ __forceinline__ uint32_t decode_pair(stream_reader & r, const lut_entry * lut, const uint16_t * residual_row,
                                                uint32_t col2, uint32_t ncols2, uint32_t threads) {
-    const bool last = col2 + threads >= ncols2;
-    const uint32_t exponent_bits = last ? decode_terminal_bits(r, lut) : decode_exponent_bits(r, lut);
+    const uint32_t exponent_bits = decode_pair_exponent_bits(r, lut, col2 + threads >= ncols2);
     return exponent_bits | bf16_pair_residual_bits(residual_row[col2]);
 }
 

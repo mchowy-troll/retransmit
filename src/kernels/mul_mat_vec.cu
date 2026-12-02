@@ -21,8 +21,11 @@ namespace {
 
 __device__ __forceinline__ nv_bfloat162 decode_operand(stream_reader & r, const mmvf_operand & op, int row, int col2,
                                                        int ncols2, int threads) {
-    const uint16_t * residual_row = op.view.residual + size_t(row) * uint32_t(ncols2);
-    const uint32_t pair = decode_pair(r, op.lut, residual_row, col2, ncols2, threads);
+    const uint16_t * residual = op.view.residual + size_t(row) * uint32_t(ncols2) + uint32_t(col2);
+    // Let the residual load overlap the dependent exponent loads.
+    const uint32_t residual_value = *residual;
+    const bool last = col2 + threads >= ncols2;
+    const uint32_t pair = decode_pair_exponent_bits(r, op.lut, last) | bf16_pair_residual_bits(residual_value);
     return __halves2bfloat162(__ushort_as_bfloat16(uint16_t(pair)), __ushort_as_bfloat16(uint16_t(pair >> 16)));
 }
 
