@@ -36,6 +36,17 @@ target_include_directories(retransmit_kernels PUBLIC ${ggml_include_dirs})
 target_link_libraries(retransmit_kernels PUBLIC retransmit_core retransmit_hardware)
 target_compile_options(retransmit_kernels PRIVATE ${ggml_cuda_options})
 
+add_library(retransmit_integration STATIC src/integration/weights.cu)
+target_link_libraries(retransmit_integration PUBLIC retransmit_kernels)
+target_compile_options(retransmit_integration PRIVATE ${ggml_cuda_options})
+
+# The libraries are linked into shared libraries such as libggml-cuda.
+set_target_properties(retransmit_core retransmit_hardware retransmit_kernels retransmit_integration
+                      PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+# Tests only when retrANSMIT is the top-level project, not when it is included with add_subdirectory.
+if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+
 enable_testing()
 
 add_executable(retransmit_bf16_test tests/core/bf16_test.cu)
@@ -63,17 +74,25 @@ if (upstream_mmvf_end EQUAL -1)
     message(FATAL_ERROR "ggml-cuda/mmvf.cu: end of the original kernel not found")
 endif()
 string(SUBSTRING "${upstream_mmvf_text}" 0 ${upstream_mmvf_end} upstream_mmvf_kernel)
-file(WRITE "${CMAKE_BINARY_DIR}/generated/upstream_mmvf_kernel.cuh" "${upstream_mmvf_kernel}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/upstream_mmvf_kernel.cuh" "${upstream_mmvf_kernel}")
 
 add_executable(retransmit_mul_mat_vec_test tests/kernels/mul_mat_vec_test.cu)
-target_include_directories(retransmit_mul_mat_vec_test PRIVATE "${CMAKE_BINARY_DIR}/generated")
+target_include_directories(retransmit_mul_mat_vec_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(retransmit_mul_mat_vec_test PRIVATE retransmit_kernels)
 target_compile_options(retransmit_mul_mat_vec_test PRIVATE ${ggml_cuda_options})
 add_test(NAME mul_mat_vec COMMAND retransmit_mul_mat_vec_test)
 
+add_executable(retransmit_weights_test tests/integration/weights_test.cu)
+target_include_directories(retransmit_weights_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_link_libraries(retransmit_weights_test PRIVATE retransmit_integration)
+target_compile_options(retransmit_weights_test PRIVATE ${ggml_cuda_options})
+add_test(NAME weights COMMAND retransmit_weights_test)
+
 add_executable(retransmit_bf16_host_call EXCLUDE_FROM_ALL tests/core/bf16_host_call.cu)
 target_link_libraries(retransmit_bf16_host_call PRIVATE retransmit_core)
 add_test(NAME bf16_host_call_rejected
-         COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target retransmit_bf16_host_call)
+         COMMAND ${CMAKE_COMMAND} --build ${CMAKE_CURRENT_BINARY_DIR} --target retransmit_bf16_host_call)
 set_tests_properties(bf16_host_call_rejected PROPERTIES
     PASS_REGULAR_EXPRESSION "calling a __device__ function.*from a __host__ function.*is not allowed")
+
+endif()
