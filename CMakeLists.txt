@@ -13,6 +13,9 @@ set(CMAKE_CUDA_EXTENSIONS OFF)
 add_library(retransmit_core STATIC src/core/model.cu src/core/encoder.cu)
 target_include_directories(retransmit_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
+add_library(retransmit_hardware STATIC src/hardware/lut.cu)
+target_link_libraries(retransmit_hardware PUBLIC retransmit_core)
+
 # Kernels derived from llama.cpp are compiled against its ggml CUDA headers, pinned to b12900.
 set(RETRANSMIT_LLAMA_CPP_DIR "" CACHE PATH "llama.cpp b12900 source tree")
 set(upstream_mmvf "${RETRANSMIT_LLAMA_CPP_DIR}/ggml/src/ggml-cuda/mmvf.cu")
@@ -30,7 +33,7 @@ set(ggml_cuda_options --use_fast_math --extended-lambda)
 
 add_library(retransmit_kernels STATIC src/kernels/mul_mat_vec.cu)
 target_include_directories(retransmit_kernels PUBLIC ${ggml_include_dirs})
-target_link_libraries(retransmit_kernels PUBLIC retransmit_core)
+target_link_libraries(retransmit_kernels PUBLIC retransmit_core retransmit_hardware)
 target_compile_options(retransmit_kernels PRIVATE ${ggml_cuda_options})
 
 enable_testing()
@@ -46,6 +49,10 @@ add_test(NAME model COMMAND retransmit_model_test)
 add_executable(retransmit_codec_test tests/core/codec_test.cu)
 target_link_libraries(retransmit_codec_test PRIVATE retransmit_core)
 add_test(NAME codec COMMAND retransmit_codec_test)
+
+add_executable(retransmit_lut_test tests/hardware/lut_test.cu)
+target_link_libraries(retransmit_lut_test PRIVATE retransmit_hardware)
+add_test(NAME lut COMMAND retransmit_lut_test)
 
 # The original kernel for the tests: mmvf.cu up to its host-side launch code, unmodified.
 file(READ "${upstream_mmvf}" upstream_mmvf_text)

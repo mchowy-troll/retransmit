@@ -38,4 +38,15 @@ __device__ __forceinline__ uint32_t bf16_pair_join(uint32_t exponents, uint32_t 
     return uint32_t(bf16_join(exponents, residual)) | (uint32_t(bf16_join(exponents >> 8, residual >> 8)) << 16);
 }
 
+// Exponent pair at its bit positions in the BF16 pair; bf16_pair_exponent_bits(e) | bf16_pair_residual_bits(r)
+// equals bf16_pair_join(e, r).
+__device__ __forceinline__ uint32_t bf16_pair_exponent_bits(uint32_t exponents) {
+    return ((exponents & 0xffu) << 7) | ((exponents & 0xff00u) << 15);
+}
+
+// Residual pair at its sign and mantissa bit positions in the BF16 pair.
+__device__ __forceinline__ uint32_t bf16_pair_residual_bits(uint32_t residual) {
+    return (residual & 0x7fu) | ((residual & 0x80u) << 8) | ((residual & 0x7f00u) << 8) | ((residual & 0x8000u) << 16);
+}
+
 } // namespace retransmit

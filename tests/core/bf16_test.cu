@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Marcin Gluziński
-// Exhaustive GPU qualification of src/core/bf16.cuh: all 2^16 words and all 2^32 pairs.
+// Exhaustive GPU qualification of src/core/bf16.cuh: all 2^16 words, all 2^32 pairs and all 2^32
+// (exponent pair, residual pair) combinations of the bit-position helpers.
 // The oracle uses PTX bit-field extraction instead of the shifts and masks under test.
 #include "core/bf16.cuh"
 
@@ -100,6 +101,22 @@ __global__ void pair_kernel(unsigned long long * counters) {
     add(counters, kNegativeUndetected, negative);
 }
 
+// bf16_pair_exponent_bits(e) | bf16_pair_residual_bits(r) == bf16_pair_join(e, r) for all 16-bit e and r.
+__global__ void split_bits_kernel(unsigned long long * counters) {
+    unsigned long long checked = 0;
+    unsigned long long mismatch = 0;
+    const unsigned long long stride = (unsigned long long) gridDim.x * blockDim.x;
+    for (unsigned long long i = (unsigned long long) blockIdx.x * blockDim.x + threadIdx.x; i < (1ull << 32); i += stride) {
+        const uint32_t e = uint32_t(i) & 0xffffu;
+        const uint32_t r = uint32_t(i >> 16);
+        ++checked;
+        mismatch += (retransmit::bf16_pair_exponent_bits(e) | retransmit::bf16_pair_residual_bits(r)) !=
+                    retransmit::bf16_pair_join(e, r);
+    }
+    add(counters, 0, checked);
+    add(counters, 1, mismatch);
+}
+
 #define RETRANSMIT_CHECK(call)                                                                      \
     do {                                                                                            \
         const cudaError_t err_ = (call);                                                            \
@@ -130,16 +147,18 @@ int main() {
     std::printf("RETRANSMIT_DEVICE,%s,cc=%d.%d,sm=%d\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
 
     unsigned long long * d_counters = nullptr;
-    RETRANSMIT_CHECK(cudaMalloc(&d_counters, 2 * kCounterCount * sizeof(unsigned long long)));
-    RETRANSMIT_CHECK(cudaMemset(d_counters, 0, 2 * kCounterCount * sizeof(unsigned long long)));
+    RETRANSMIT_CHECK(cudaMalloc(&d_counters, (2 * kCounterCount + 2) * sizeof(unsigned long long)));
+    RETRANSMIT_CHECK(cudaMemset(d_counters, 0, (2 * kCounterCount + 2) * sizeof(unsigned long long)));
 
     single_kernel<<<256, 256>>>(d_counters);
     RETRANSMIT_CHECK(cudaGetLastError());
     pair_kernel<<<prop.multiProcessorCount * 16, 256>>>(d_counters + kCounterCount);
     RETRANSMIT_CHECK(cudaGetLastError());
+    split_bits_kernel<<<prop.multiProcessorCount * 16, 256>>>(d_counters + 2 * kCounterCount);
+    RETRANSMIT_CHECK(cudaGetLastError());
     RETRANSMIT_CHECK(cudaDeviceSynchronize());
 
-    unsigned long long got[2 * kCounterCount];
+    unsigned long long got[2 * kCounterCount + 2];
     RETRANSMIT_CHECK(cudaMemcpy(got, d_counters, sizeof(got), cudaMemcpyDeviceToHost));
     RETRANSMIT_CHECK(cudaFree(d_counters));
 
@@ -147,7 +166,11 @@ int main() {
     const unsigned long long expected_pair[kCounterCount] = {1ull << 32, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     const bool single_pass = report("SINGLE", got, expected_single);
     const bool pair_pass = report("PAIR", got + kCounterCount, expected_pair);
-    const bool pass = single_pass && pair_pass;
+    const unsigned long long * split = got + 2 * kCounterCount;
+    const bool split_pass = split[0] == (1ull << 32) && split[1] == 0;
+    std::printf("RETRANSMIT_BF16_SPLIT_BITS,checked=%llu,mismatch=%llu,%s\n", split[0], split[1],
+                split_pass ? "PASS" : "FAIL");
+    const bool pass = single_pass && pair_pass && split_pass;
     std::printf("RETRANSMIT_BF16_%s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;
 }

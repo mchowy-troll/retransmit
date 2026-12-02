@@ -15,9 +15,15 @@ namespace retransmit {
 // Largest number of activation columns handled by the vector kernel (MMVF_MAX_BATCH_SIZE upstream).
 inline constexpr uint32_t mmvf_max_columns = 8;
 
+// How the decoder reads the LUT. global: lut is the LUT from build_model. expanded_global: lut points to the
+// result of expand_lut. expanded_texture: lut_texture was created by create_lut_texture over the result of
+// expand_lut (lut may be nullptr).
+enum class lut_path : uint32_t { global = 0, expanded_global = 1, expanded_texture = 2 };
+
 struct mmvf_operand {
     encoded_view view;
     const lut_entry * lut;
+    cudaTextureObject_t lut_texture;
 };
 
 // One encoded BF16 weight matrix; shape.threads must equal mmvf_block_size(shape.k).
@@ -25,9 +31,10 @@ struct mmvf_weights {
     mmvf_operand operand;
     matrix_shape shape;
     length_format format;
+    lut_path path;
 };
 
-// Fused epilogue of the original kernel, available for a single activation column.
+// Fused epilogue of the original kernel, available for a single activation column. The gate uses the same path.
 struct mmvf_fusion {
     const mmvf_weights * gate;
     const float * x_bias;

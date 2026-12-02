@@ -3,6 +3,7 @@
 // Device-side decoder: every lane of a group decodes its own stream, in the original column order.
 #pragma once
 
+#include "core/bf16.cuh"
 #include "core/format.cuh"
 #include "core/model.cuh"
 
@@ -109,6 +110,26 @@ template <class Lut> __device__ __forceinline__ uint32_t decode_terminal(stream_
     const uint32_t seed = r.state;
     r.state = 0;
     return seed < dictionary_size ? lut(lut_terminal_base + seed).symbol : seed - dictionary_size;
+}
+
+// decode_exponents for an expanded LUT (hardware/lut.cuh): the pair as bf16_pair_exponent_bits.
+template <class Lut> __device__ __forceinline__ uint32_t decode_exponent_bits(stream_reader & r, const Lut & lut) {
+    uint32_t symbol = decode_step(r, lut(lut_pair_base + (r.state & (rans_scale - 1))));
+    if (symbol == escape_symbol) {
+        const uint32_t lo = decode_step(r, lut(lut_single_base + (r.state & (rans_scale - 1))));
+        const uint32_t hi = decode_step(r, lut(lut_single_base + (r.state & (rans_scale - 1))));
+        symbol = bf16_pair_exponent_bits(lo | (hi << 8));
+    }
+    return symbol;
+}
+
+// decode_terminal for an expanded LUT: the pair as bf16_pair_exponent_bits.
+template <class Lut> __device__ __forceinline__ uint32_t decode_terminal_bits(stream_reader & r, const Lut & lut) {
+    require(r.position == r.end && r.state < dictionary_size + pair_symbols);
+    const uint32_t seed = r.state;
+    r.state = 0;
+    return seed < dictionary_size ? lut(lut_terminal_base + seed).symbol
+                                  : bf16_pair_exponent_bits(seed - dictionary_size);
 }
 
 __device__ __forceinline__ void close_stream(const stream_reader & r) {
