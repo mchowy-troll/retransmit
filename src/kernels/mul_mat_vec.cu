@@ -502,11 +502,6 @@ namespace {
 
 constexpr int warp_size = 32;
 
-// init_fastdiv_values(1) of the original host code, without its assertion path.
-uint3 fastdiv_one() {
-    return make_uint3(1, 0, 1);
-}
-
 template <int block_size, int columns, bool has_fusion>
 cudaError_t launch(const mmvf_weights & x, const mmvf_operand & gate, const ggml_cuda_mm_fusion_args_device & fusion,
                    const float * y, float * dst, int stride_col_y, int stride_col_dst, cudaStream_t stream,
@@ -514,6 +509,7 @@ cudaError_t launch(const mmvf_weights & x, const mmvf_operand & gate, const ggml
     const int nbytes_shared = warp_size * sizeof(float) + (has_fusion ? warp_size * sizeof(float) : 0);
     const dim3 block_nums(x.shape.rows, 1, 1);
     const dim3 block_dims(block_size, 1, 1);
+    const uint3 unit_ratio = init_fastdiv_values(1);
     const auto kernel = retransmit_mul_mat_vec_f<nv_bfloat16, float, columns, block_size, has_fusion, false, float>;
     if (programmatic_launch) {
         // The launch configuration of ggml_cuda_pdl_config.
@@ -529,14 +525,14 @@ cudaError_t launch(const mmvf_weights & x, const mmvf_operand & gate, const ggml
         cfg.numAttrs = 1;
         const cudaError_t err = cudaLaunchKernelEx(
             &cfg, kernel, nullptr, y, nullptr, fusion, dst, int(x.shape.k / 2), make_uint3(0, 0, 0), int(x.shape.k),
-            stride_col_y / 2, stride_col_dst, fastdiv_one(), 0, 0, 0, fastdiv_one(), 0, 0, 0, 0, x.operand, gate,
+            stride_col_y / 2, stride_col_dst, unit_ratio, 0, 0, 0, unit_ratio, 0, 0, 0, 0, x.operand, gate,
             nullptr, nullptr, 0u);
         const cudaError_t last = cudaGetLastError();
         return err != cudaSuccess ? err : last;
     }
     kernel<<<block_nums, block_dims, nbytes_shared, stream>>>(
         nullptr, y, nullptr, fusion, dst, int(x.shape.k / 2), make_uint3(0, 0, 0), int(x.shape.k), stride_col_y / 2,
-        stride_col_dst, fastdiv_one(), 0, 0, 0, fastdiv_one(), 0, 0, 0, 0, x.operand, gate, nullptr, nullptr, 0);
+        stride_col_dst, unit_ratio, 0, 0, 0, unit_ratio, 0, 0, 0, 0, x.operand, gate, nullptr, nullptr, 0);
     return cudaGetLastError();
 }
 
@@ -601,7 +597,7 @@ cudaError_t launch_experts(const expert_launch & a) {
     const auto kernel = retransmit_mul_mat_vec_f<nv_bfloat16, float, 1, block_size, has_fusion, multi_token, float, true>;
     const int k = int(a.x.shape.k);
     const uint3 no_ratio = make_uint3(0, 0, 0);
-    const uint3 sample_ratio = fastdiv_one();
+    const uint3 sample_ratio = init_fastdiv_values(1);
     mmvf_operand unused{};
     if (a.pdl) {
         cudaLaunchAttribute attr{};
@@ -637,15 +633,6 @@ cudaError_t launch_expert_variant(const expert_launch & a, bool has_fusion) {
         return launch_experts<block_size, true, false>(a);
     }
     return launch_experts<block_size, false, false>(a);
-}
-
-uint3 channel_divisor(uint32_t d) {
-    uint32_t shift = 0;
-    while ((1u << shift) < d) {
-        ++shift;
-    }
-    const uint32_t multiplier = uint32_t((uint64_t{1} << 32) * ((uint64_t{1} << shift) - d) / d + 1);
-    return make_uint3(multiplier, shift, d);
 }
 
 bool valid(const matrix_shape & shape) {
@@ -735,7 +722,7 @@ cudaError_t mul_mat_vec_experts(const mmvf_experts & x, const mmvf_experts * gat
     fusion.glu_op = glu_op;
     fusion.glu_limit = glu_limit;
     const expert_launch args{x, gate ? gate->operands : nullptr, fusion, ids, y, dst,
-                             dim3(x.shape.rows, nchannels_dst, ncols_dst), channel_divisor(nchannels_y), int(stride_col_y),
+                             dim3(x.shape.rows, nchannels_dst, ncols_dst), init_fastdiv_values(nchannels_y), int(stride_col_y),
                              int(stride_col_dst), int(stride_channel_y), int(stride_channel_dst), int(ids_stride),
                              stream, programmatic_launch};
     switch (x.shape.threads) {

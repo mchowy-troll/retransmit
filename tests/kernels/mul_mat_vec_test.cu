@@ -310,12 +310,7 @@ __global__ void generate_ids(int32_t * ids, uint32_t tokens, uint32_t used, uint
 template <int block_size, bool has_fusion, bool multi_token>
 void original_expert_kernel(const ExpertCase & c, const ExpertInputs & in, float * dst) {
     const int shared = 32 * sizeof(float) * (has_fusion ? 2 : 1);
-    uint32_t shift = 0;
-    while ((1u << shift) < c.channels_y) {
-        ++shift;
-    }
-    const uint32_t multiplier = uint32_t((uint64_t{1} << 32) * ((1u << shift) - c.channels_y) / c.channels_y + 1);
-    const uint3 divisor = make_uint3(multiplier, shift, c.channels_y);
+    const uint3 divisor = init_fastdiv_values(c.channels_y);
     mul_mat_vec_f<nv_bfloat16, float, 1, block_size, has_fusion, multi_token>
         <<<dim3(in.rows, c.used, c.tokens), dim3(block_size), shared>>>(
             in.raw, in.y, in.ids, in.fusion, dst, in.k / 2, divisor, in.k,

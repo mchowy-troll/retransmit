@@ -33,6 +33,12 @@ target_include_directories(retransmit_kernels PUBLIC ${ggml_include_dirs})
 target_link_libraries(retransmit_kernels PUBLIC retransmit_core)
 target_compile_options(retransmit_kernels PRIVATE ${ggml_cuda_options})
 
+if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    # init_fastdiv_values uses the upstream assertion handler.
+    add_subdirectory("${RETRANSMIT_LLAMA_CPP_DIR}/ggml" "${CMAKE_CURRENT_BINARY_DIR}/ggml" EXCLUDE_FROM_ALL)
+endif()
+target_link_libraries(retransmit_kernels PRIVATE ggml-base)
+
 add_library(retransmit_integration STATIC src/integration/weights.cu)
 target_link_libraries(retransmit_integration PUBLIC retransmit_kernels)
 target_compile_options(retransmit_integration PRIVATE ${ggml_cuda_options})
