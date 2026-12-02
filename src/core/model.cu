@@ -194,26 +194,59 @@ model_kernel(uint32_t * histogram, uint32_t pair_count, model * out, uint32_t * 
     }
 }
 
+bool valid(const model_workspace & workspace) {
+    return workspace.partitions && workspace.histogram;
+}
+
+bool valid(const model_output & output) {
+    return output.stats && output.rank_of_pair && output.lut;
+}
+
 } // namespace
 
-cudaError_t build_model(const uint32_t * pairs, uint32_t pair_count, const model_workspace & workspace,
-                        const model_output & output, cudaStream_t stream) {
-    if (!pairs || pair_count == 0 || pair_count > max_pair_count || !workspace.partitions || !workspace.histogram ||
-        !output.stats || !output.rank_of_pair || !output.lut) {
+cudaError_t begin_histogram(const model_workspace & workspace, cudaStream_t stream) {
+    if (!valid(workspace)) {
         return cudaErrorInvalidValue;
     }
-    cudaError_t err = cudaMemsetAsync(workspace.partitions, 0,
-                                      size_t(histogram_partitions) * pair_symbols * sizeof(uint32_t), stream);
-    if (err != cudaSuccess) {
-        return err;
+    return cudaMemsetAsync(workspace.partitions, 0, size_t(histogram_partitions) * pair_symbols * sizeof(uint32_t),
+                           stream);
+}
+
+cudaError_t add_to_histogram(const uint32_t * pairs, uint32_t pair_count, const model_workspace & workspace,
+                             cudaStream_t stream) {
+    if (!pairs || pair_count == 0 || pair_count > max_pair_count || !valid(workspace)) {
+        return cudaErrorInvalidValue;
     }
     const uint32_t wanted = (pair_count + histogram_threads - 1) / histogram_threads;
     const uint32_t blocks = wanted < histogram_max_blocks ? wanted : histogram_max_blocks;
     histogram_kernel<<<blocks, histogram_threads, 0, stream>>>(pairs, pair_count, workspace.partitions);
-    reduce_kernel<<<pair_symbols / 256, 256, 0, stream>>>(workspace.partitions, workspace.histogram);
-    model_kernel<<<1, build_threads, 0, stream>>>(workspace.histogram, pair_count, output.stats, output.rank_of_pair,
-                                                  output.lut);
     return cudaGetLastError();
+}
+
+cudaError_t finish_model(const model_workspace & workspace, uint32_t total_pair_count, const model_output & output,
+                         cudaStream_t stream) {
+    if (total_pair_count == 0 || total_pair_count > max_pair_count || !valid(workspace) || !valid(output)) {
+        return cudaErrorInvalidValue;
+    }
+    reduce_kernel<<<pair_symbols / 256, 256, 0, stream>>>(workspace.partitions, workspace.histogram);
+    model_kernel<<<1, build_threads, 0, stream>>>(workspace.histogram, total_pair_count, output.stats,
+                                                  output.rank_of_pair, output.lut);
+    return cudaGetLastError();
+}
+
+cudaError_t build_model(const uint32_t * pairs, uint32_t pair_count, const model_workspace & workspace,
+                        const model_output & output, cudaStream_t stream) {
+    if (!pairs || pair_count == 0 || pair_count > max_pair_count || !valid(workspace) || !valid(output)) {
+        return cudaErrorInvalidValue;
+    }
+    cudaError_t err = begin_histogram(workspace, stream);
+    if (err == cudaSuccess) {
+        err = add_to_histogram(pairs, pair_count, workspace, stream);
+    }
+    if (err == cudaSuccess) {
+        err = finish_model(workspace, pair_count, output, stream);
+    }
+    return err;
 }
 
 } // namespace retransmit

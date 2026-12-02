@@ -57,7 +57,17 @@ struct model_output {
 };
 
 // Builds the model of one matrix from its BF16 weights viewed as pairs. Host code only launches kernels.
+// build_model is begin_histogram, add_to_histogram over all pairs and finish_model.
 cudaError_t build_model(const uint32_t * pairs, uint32_t pair_count, const model_workspace & workspace,
                         const model_output & output, cudaStream_t stream);
+
+// The same model from the pairs of a matrix given in portions: begin_histogram clears the workspace,
+// add_to_histogram counts one portion (counts add up across calls), finish_model builds the model of
+// total_pair_count pairs, which must equal the sum of the portions.
+cudaError_t begin_histogram(const model_workspace & workspace, cudaStream_t stream);
+cudaError_t add_to_histogram(const uint32_t * pairs, uint32_t pair_count, const model_workspace & workspace,
+                             cudaStream_t stream);
+cudaError_t finish_model(const model_workspace & workspace, uint32_t total_pair_count, const model_output & output,
+                         cudaStream_t stream);
 
 } // namespace retransmit

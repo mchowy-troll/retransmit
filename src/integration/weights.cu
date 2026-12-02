@@ -11,21 +11,49 @@
 namespace retransmit {
 namespace {
 
-template <class T> cudaError_t allocate(T ** p, size_t count) {
-    return cudaMalloc(reinterpret_cast<void **>(p), count * sizeof(T));
-}
-
-// Model buffers needed only while the matrix is compressed.
+// Temporary device memory of one compression with the bookkeeping of its peak.
 struct temporaries {
     model_workspace workspace{};
     model_output model{};
+    uint32_t * chunk = nullptr;
+    chunked_encoder encoder{};
+    size_t workspace_bytes = 0;
+    size_t held = 0;
+    size_t peak = 0;
+
+    template <class T> cudaError_t allocate(T ** p, size_t count, size_t * bytes = nullptr) {
+        const cudaError_t err = cudaMalloc(reinterpret_cast<void **>(p), count * sizeof(T));
+        if (err == cudaSuccess) {
+            add(count * sizeof(T));
+            if (bytes) {
+                *bytes += count * sizeof(T);
+            }
+        }
+        return err;
+    }
+
+    void add(size_t bytes) {
+        held += bytes;
+        peak = held > peak ? held : peak;
+    }
+
+    cudaError_t free_workspace() {
+        const cudaError_t a = cudaFree(workspace.partitions);
+        const cudaError_t b = cudaFree(workspace.histogram);
+        workspace = model_workspace{};
+        held -= workspace_bytes;
+        workspace_bytes = 0;
+        return a != cudaSuccess ? a : b;
+    }
 
     ~temporaries() {
+        end_chunked_encoding(encoder);
         cudaFree(workspace.partitions);
         cudaFree(workspace.histogram);
         cudaFree(model.stats);
         cudaFree(model.rank_of_pair);
         cudaFree(model.lut);
+        cudaFree(chunk);
     }
 };
 
@@ -40,28 +68,61 @@ struct temporaries {
 
 } // namespace
 
-cudaError_t compress_weights(const uint16_t * raw, uint32_t rows, uint32_t k, length_format format, lut_path path,
-                             compressed_weights & out, cudaStream_t stream) {
+cudaError_t compress_weights(const void * host_raw, uint32_t rows, uint32_t k, length_format format, lut_path path,
+                             size_t max_chunk_bytes, compressed_weights & out, cudaStream_t stream) {
     out = compressed_weights{};
     const uint64_t pair_count = uint64_t(rows) * k / 2;
-    if (!raw || reinterpret_cast<uintptr_t>(raw) % 4 != 0 || rows == 0 || k == 0 || k % 2 != 0 ||
-        pair_count > max_pair_count || (format != length_format::fixed && format != length_format::adaptive) ||
-        (path != lut_path::global && path != lut_path::expanded_global && path != lut_path::expanded_texture)) {
+    if (!host_raw || rows == 0 || k == 0 || k % 2 != 0 || pair_count > max_pair_count ||
+        (format != length_format::fixed && format != length_format::adaptive) ||
+        (path != lut_path::global && path != lut_path::expanded_global && path != lut_path::expanded_texture) ||
+        max_chunk_bytes == 0) {
         return cudaErrorInvalidValue;
     }
-    const uint32_t * pairs = reinterpret_cast<const uint32_t *>(raw);
     const matrix_shape shape{rows, k, mmvf_block_size(k)};
+    const size_t row_bytes = size_t(k) * sizeof(uint16_t);
+    const size_t fitting_rows = max_chunk_bytes / row_bytes;
+    const uint32_t chunk_rows = fitting_rows == 0 ? 1u : fitting_rows < rows ? uint32_t(fitting_rows) : rows;
+    const uint32_t half = k / 2;
+    const unsigned char * host = static_cast<const unsigned char *>(host_raw);
+    // Copies the portion starting at row first to the portion buffer; returns its row count.
+    const auto load = [&](temporaries & t, uint32_t first, uint32_t & portion) {
+        portion = rows - first < chunk_rows ? rows - first : chunk_rows;
+        return cudaMemcpyAsync(t.chunk, host + size_t(first) * row_bytes, size_t(portion) * row_bytes,
+                               cudaMemcpyHostToDevice, stream);
+    };
 
     temporaries t;
-    RETRANSMIT_TRY(allocate(&t.workspace.partitions, size_t(histogram_partitions) * pair_symbols));
-    RETRANSMIT_TRY(allocate(&t.workspace.histogram, pair_symbols));
-    RETRANSMIT_TRY(allocate(&t.model.stats, 1));
-    RETRANSMIT_TRY(allocate(&t.model.rank_of_pair, pair_symbols));
-    RETRANSMIT_TRY(allocate(&t.model.lut, lut_entries));
-    RETRANSMIT_TRY(build_model(pairs, uint32_t(pair_count), t.workspace, t.model, stream));
-    RETRANSMIT_TRY(encode_matrix(pairs, shape, format, t.model, out.encoded, stream));
+    RETRANSMIT_TRY(t.allocate(&t.chunk, size_t(chunk_rows) * half));
+    RETRANSMIT_TRY(t.allocate(&t.workspace.partitions, size_t(histogram_partitions) * pair_symbols, &t.workspace_bytes));
+    RETRANSMIT_TRY(t.allocate(&t.workspace.histogram, pair_symbols, &t.workspace_bytes));
+    RETRANSMIT_TRY(t.allocate(&t.model.stats, 1));
+    RETRANSMIT_TRY(t.allocate(&t.model.rank_of_pair, pair_symbols));
+    RETRANSMIT_TRY(t.allocate(&t.model.lut, lut_entries));
 
-    RETRANSMIT_TRY(allocate(&out.lut, lut_entries));
+    // Pass 1: the model histogram.
+    RETRANSMIT_TRY(begin_histogram(t.workspace, stream));
+    for (uint32_t first = 0, portion = 0; first < rows; first += portion) {
+        RETRANSMIT_TRY(load(t, first, portion));
+        RETRANSMIT_TRY(add_to_histogram(t.chunk, portion * half, t.workspace, stream));
+    }
+    RETRANSMIT_TRY(finish_model(t.workspace, uint32_t(pair_count), t.model, stream));
+    RETRANSMIT_TRY(cudaStreamSynchronize(stream));
+    RETRANSMIT_TRY(t.free_workspace());
+
+    // Pass 2: sizes of the encoded groups; pass 3: packing.
+    RETRANSMIT_TRY(begin_chunked_encoding(shape, format, chunk_rows, t.encoder, out.encoded));
+    t.add(t.encoder.temporary_bytes);
+    for (uint32_t first = 0, portion = 0; first < rows; first += portion) {
+        RETRANSMIT_TRY(load(t, first, portion));
+        RETRANSMIT_TRY(size_chunk(t.encoder, t.chunk, portion, t.model, out.encoded, stream));
+    }
+    RETRANSMIT_TRY(allocate_payload(t.encoder, out.encoded, stream));
+    for (uint32_t first = 0, portion = 0; first < rows; first += portion) {
+        RETRANSMIT_TRY(load(t, first, portion));
+        RETRANSMIT_TRY(pack_chunk(t.encoder, t.chunk, portion, t.model, out.encoded, stream));
+    }
+
+    RETRANSMIT_TRY(cudaMalloc(reinterpret_cast<void **>(&out.lut), lut_entries * sizeof(lut_entry)));
     if (path == lut_path::global) {
         RETRANSMIT_TRY(cudaMemcpyAsync(out.lut, t.model.lut, lut_entries * sizeof(lut_entry), cudaMemcpyDeviceToDevice,
                                        stream));
@@ -82,6 +143,7 @@ cudaError_t compress_weights(const uint16_t * raw, uint32_t rows, uint32_t k, le
     out.device_bytes = size_t(out.encoded.payload_words) * sizeof(uint32_t) + (size_t(rows) + 1) * sizeof(uint32_t) +
                        size_t(groups) * sizeof(uint16_t) + size_t(pair_count) * sizeof(uint16_t) +
                        size_t(lut_entries) * sizeof(lut_entry);
+    out.peak_temporary_bytes = t.peak;
     return cudaSuccess;
 }
 

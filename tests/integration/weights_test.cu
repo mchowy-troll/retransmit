@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Marcin Gluziński
-// GPU qualification of src/integration/weights.cu: compress_weights on row-major BF16 matrices, then
-// mul_mat_vec on the result against the original llama.cpp mul_mat_vec_f on the raw weights; the whole
-// destination buffers, padding included, must be bit-identical, in both length formats and all three LUT
-// read paths. Also the memory accounting, the rejected arguments and the release of a zeroed structure.
+// GPU qualification of src/integration/weights.cu: compress_weights on row-major BF16 matrices in host memory,
+// in portions of one row, about a third of the rows and the whole matrix. The encoded matrix must be
+// bit-identical to encode_matrix on the whole matrix in device memory; mul_mat_vec on the result, launched with
+// programmatic stream serialization on a stream of its own, against the original llama.cpp mul_mat_vec_f on the
+// raw weights: the whole destination buffers, padding included, must be bit-identical, in both length formats
+// and all three LUT read paths. Also the memory accounting, the rejected arguments and the release of a zeroed
+// structure.
 // upstream_mmvf_kernel.cuh is generated at configure time from llama.cpp ggml/src/ggml-cuda/mmvf.cu.
 #include "upstream_mmvf_kernel.cuh"
 
+#include "core/encoder.cuh"
+#include "core/model.cuh"
 #include "integration/weights.cuh"
 
 #include <cuda_runtime.h>
@@ -15,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <vector>
 
 namespace {
 
@@ -112,13 +118,73 @@ constexpr uint32_t kPadding = 7;
 // Both destination buffers start as 0x7f7f7f7f words; every word must end identical.
 constexpr uint32_t kUntouched = 0x7f7f7f7fu;
 
-bool run(uint32_t rows, uint32_t k, length_format format, lut_path path, uint32_t seed, bool & pass) {
+template <class T> bool same_device_bytes(const T * a, const T * b, size_t count) {
+    if (count == 0) {
+        return true;
+    }
+    if (!a || !b) {
+        return false;
+    }
+    std::vector<unsigned char> ha(count * sizeof(T));
+    std::vector<unsigned char> hb(count * sizeof(T));
+    if (cudaMemcpy(ha.data(), a, ha.size(), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(hb.data(), b, hb.size(), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return false;
+    }
+    return std::memcmp(ha.data(), hb.data(), ha.size()) == 0;
+}
+
+// The reference encoding: build_model and encode_matrix on the whole matrix in device memory.
+bool reference(const uint16_t * raw, uint32_t rows, uint32_t k, length_format format, retransmit::encoded_matrix & ref) {
+    retransmit::model_workspace workspace{};
+    retransmit::model_output model{};
+    RETRANSMIT_CHECK(cudaMalloc(&workspace.partitions,
+                                size_t(retransmit::histogram_partitions) * retransmit::pair_symbols * sizeof(uint32_t)));
+    RETRANSMIT_CHECK(cudaMalloc(&workspace.histogram, retransmit::pair_symbols * sizeof(uint32_t)));
+    RETRANSMIT_CHECK(cudaMalloc(&model.stats, sizeof(retransmit::model)));
+    RETRANSMIT_CHECK(cudaMalloc(&model.rank_of_pair, retransmit::pair_symbols * sizeof(uint32_t)));
+    RETRANSMIT_CHECK(cudaMalloc(&model.lut, retransmit::lut_entries * sizeof(retransmit::lut_entry)));
+    const uint32_t * pairs = reinterpret_cast<const uint32_t *>(raw);
+    const retransmit::matrix_shape shape{rows, k, retransmit::mmvf_block_size(k)};
+    RETRANSMIT_CHECK(retransmit::build_model(pairs, uint32_t(uint64_t(rows) * k / 2), workspace, model, nullptr));
+    RETRANSMIT_CHECK(retransmit::encode_matrix(pairs, shape, format, model, ref, nullptr));
+    RETRANSMIT_CHECK(cudaFree(workspace.partitions));
+    RETRANSMIT_CHECK(cudaFree(workspace.histogram));
+    RETRANSMIT_CHECK(cudaFree(model.stats));
+    RETRANSMIT_CHECK(cudaFree(model.rank_of_pair));
+    RETRANSMIT_CHECK(cudaFree(model.lut));
+    return true;
+}
+
+// Bound on the temporary device memory: the chunked encoder (portion buffers and 12 bytes per group plus one
+// offset, counters), the portion buffer of raw weights, the model workspace and the model output.
+size_t temporary_bound(uint32_t rows, uint32_t k, uint32_t chunk_rows) {
+    const size_t threads = retransmit::mmvf_block_size(k);
+    const size_t warps = threads / 32;
+    const size_t groups = size_t(rows) * warps;
+    const size_t chunk_streams = size_t(chunk_rows) * threads;
+    const size_t stride = 3 * ((k / 2 + threads - 1) / threads);
+    const size_t encoder = chunk_streams * stride * 2 + chunk_streams * 4 * 2 + size_t(chunk_rows) * warps * 4 * 2 + 8 +
+                           groups * 12 + 4 + 8;
+    const size_t chunk = size_t(chunk_rows) * k * 2;
+    const size_t workspace = (size_t(retransmit::histogram_partitions) + 1) * retransmit::pair_symbols * 4;
+    const size_t model = sizeof(retransmit::model) + size_t(retransmit::pair_symbols) * 4 +
+                         size_t(retransmit::lut_entries) * sizeof(retransmit::lut_entry);
+    return encoder + chunk + workspace + model;
+}
+
+bool run(uint32_t rows, uint32_t k, length_format format, lut_path path, size_t chunk_bytes, uint32_t seed,
+         bool & pass) {
     const size_t count = size_t(rows) * k;
     const size_t dst_count = size_t(rows) + kPadding;
+    const size_t fitting_rows = chunk_bytes / (size_t(k) * 2);
+    const uint32_t chunk_rows = fitting_rows == 0 ? 1u : fitting_rows < rows ? uint32_t(fitting_rows) : rows;
     uint16_t * raw = nullptr;
     float * y = nullptr;
     float * dst = nullptr;
     unsigned long long * counts = nullptr;
+    cudaStream_t stream = nullptr;
+    RETRANSMIT_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     RETRANSMIT_CHECK(cudaMalloc(&raw, count * sizeof(uint16_t)));
     RETRANSMIT_CHECK(cudaMalloc(&y, size_t(k) * sizeof(float)));
     RETRANSMIT_CHECK(cudaMalloc(&dst, 2 * dst_count * sizeof(float)));
@@ -128,16 +194,34 @@ bool run(uint32_t rows, uint32_t k, length_format format, lut_path path, uint32_
     generate_weights<<<1024, 256>>>(raw, uint32_t(count), seed);
     generate_floats<<<256, 256>>>(y, k, 1234u + seed);
     RETRANSMIT_CHECK(cudaGetLastError());
+    std::vector<uint16_t> host(count);
+    RETRANSMIT_CHECK(cudaMemcpy(host.data(), raw, count * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    RETRANSMIT_CHECK(cudaDeviceSynchronize());
 
+    retransmit::encoded_matrix ref{};
+    if (!reference(raw, rows, k, format, ref)) {
+        return false;
+    }
     retransmit::compressed_weights w{};
-    RETRANSMIT_CHECK(retransmit::compress_weights(raw, rows, k, format, path, w, nullptr));
+    RETRANSMIT_CHECK(retransmit::compress_weights(host.data(), rows, k, format, path, chunk_bytes, w, stream));
     const uint32_t threads = retransmit::mmvf_block_size(k);
+    const size_t groups = size_t(rows) * threads / 32;
+    const retransmit::encoded_matrix & e = w.encoded;
+    const bool encoded_ok = e.payload_words == ref.payload_words && e.window_groups == ref.window_groups &&
+                            e.window_escapes == ref.window_escapes && e.shape.rows == rows && e.shape.k == k &&
+                            e.shape.threads == threads && e.format == format &&
+                            same_device_bytes(e.payload, ref.payload, ref.payload_words) &&
+                            same_device_bytes(e.row_base, ref.row_base, size_t(rows) + 1) &&
+                            same_device_bytes(e.group_offset, ref.group_offset, groups) &&
+                            same_device_bytes(e.residual, ref.residual, count / 2);
+    RETRANSMIT_CHECK(retransmit::free_encoded_matrix(ref));
     const size_t expected_bytes = size_t(w.encoded.payload_words) * 4 + (size_t(rows) + 1) * 4 +
                                   size_t(rows) * threads / 32 * 2 + size_t(rows) * k / 2 * 2 +
                                   size_t(retransmit::lut_entries) * 8;
+    const size_t bound = temporary_bound(rows, k, chunk_rows);
     const bool layout_ok = w.device_bytes == expected_bytes && w.weights.shape.rows == rows && w.weights.shape.k == k &&
                            w.weights.shape.threads == threads && w.weights.format == format && w.weights.path == path &&
-                           w.lut != nullptr &&
+                           w.lut != nullptr && w.peak_temporary_bytes > 0 && w.peak_temporary_bytes <= bound &&
                            (path == lut_path::expanded_texture
                                 ? w.weights.operand.lut == nullptr && w.weights.operand.lut_texture != 0
                                 : w.weights.operand.lut == w.lut && w.weights.operand.lut_texture == 0);
@@ -147,7 +231,9 @@ bool run(uint32_t rows, uint32_t k, length_format format, lut_path path, uint32_
         return false;
     }
     RETRANSMIT_CHECK(cudaGetLastError());
-    RETRANSMIT_CHECK(retransmit::mul_mat_vec(w.weights, nullptr, y, dst + dst_count, 1, k, rows, nullptr));
+    RETRANSMIT_CHECK(cudaDeviceSynchronize());
+    RETRANSMIT_CHECK(retransmit::mul_mat_vec(w.weights, nullptr, y, dst + dst_count, 1, k, rows, stream, true));
+    RETRANSMIT_CHECK(cudaStreamSynchronize(stream));
     compare<<<256, 256>>>(reinterpret_cast<const uint32_t *>(dst), reinterpret_cast<const uint32_t *>(dst + dst_count),
                           dst_count, kUntouched, counts, counts + 1);
     RETRANSMIT_CHECK(cudaGetLastError());
@@ -155,49 +241,50 @@ bool run(uint32_t rows, uint32_t k, length_format format, lut_path path, uint32_
     unsigned long long got[2];
     RETRANSMIT_CHECK(cudaMemcpy(got, counts, sizeof(got), cudaMemcpyDeviceToHost));
     const size_t device_bytes = w.device_bytes;
+    const size_t peak = w.peak_temporary_bytes;
     const bool freed = retransmit::free_compressed_weights(w) == cudaSuccess && is_zero(w);
-    const bool ok = layout_ok && freed && got[0] == 0 && got[1] == rows;
-    std::printf("WEIGHTS_%s %u %u %s %s threads=%u mismatch=%llu written=%llu device_bytes=%zu expected_bytes=%zu "
-                "raw_bytes=%zu\n",
-                ok ? "PASS" : "FAIL", rows, k, format_name(format), path_name(path), threads, got[0], got[1],
-                device_bytes, expected_bytes, count * sizeof(uint16_t));
+    const bool ok = encoded_ok && layout_ok && freed && got[0] == 0 && got[1] == rows;
+    std::printf("WEIGHTS_%s %u %u %s %s %u threads=%u encoded_identical=%d mismatch=%llu written=%llu device_bytes=%zu "
+                "expected_bytes=%zu raw_bytes=%zu chunk_bytes=%zu peak_temporary_bytes=%zu temporary_bound=%zu\n",
+                ok ? "PASS" : "FAIL", rows, k, format_name(format), path_name(path), chunk_rows, threads,
+                int(encoded_ok), got[0], got[1], device_bytes, expected_bytes, count * sizeof(uint16_t), chunk_bytes,
+                peak, bound);
     pass = pass && ok;
     RETRANSMIT_CHECK(cudaFree(raw));
     RETRANSMIT_CHECK(cudaFree(y));
     RETRANSMIT_CHECK(cudaFree(dst));
     RETRANSMIT_CHECK(cudaFree(counts));
+    RETRANSMIT_CHECK(cudaStreamDestroy(stream));
     return true;
 }
 
 struct Reject {
     const char * name;
-    uint32_t offset; // in uint16_t elements from a 4-byte aligned buffer
     bool null_raw;
     uint32_t rows;
     uint32_t k;
     length_format format;
     lut_path path;
+    size_t chunk_bytes;
 };
 
 bool rejects(bool & pass) {
-    uint16_t * raw = nullptr;
-    RETRANSMIT_CHECK(cudaMalloc(&raw, 64 * sizeof(uint16_t)));
-    RETRANSMIT_CHECK(cudaMemset(raw, 0, 64 * sizeof(uint16_t)));
+    std::vector<uint16_t> raw(64, 0);
     const Reject cases[] = {
-        {"null_raw", 0, true, 4, 8, length_format::fixed, lut_path::global},
-        {"misaligned_raw", 1, false, 4, 8, length_format::fixed, lut_path::global},
-        {"zero_rows", 0, false, 0, 8, length_format::fixed, lut_path::global},
-        {"zero_k", 0, false, 4, 0, length_format::fixed, lut_path::global},
-        {"odd_k", 0, false, 4, 7, length_format::fixed, lut_path::global},
-        {"too_many_pairs", 0, false, 65536, 65536, length_format::fixed, lut_path::global},
-        {"unknown_format", 0, false, 4, 8, length_format(2), lut_path::global},
-        {"unknown_path", 0, false, 4, 8, length_format::adaptive, lut_path(3)},
+        {"null_raw", true, 4, 8, length_format::fixed, lut_path::global, 64},
+        {"zero_rows", false, 0, 8, length_format::fixed, lut_path::global, 64},
+        {"zero_k", false, 4, 0, length_format::fixed, lut_path::global, 64},
+        {"odd_k", false, 4, 7, length_format::fixed, lut_path::global, 64},
+        {"too_many_pairs", false, 65536, 65536, length_format::fixed, lut_path::global, 64},
+        {"unknown_format", false, 4, 8, length_format(2), lut_path::global, 64},
+        {"unknown_path", false, 4, 8, length_format::adaptive, lut_path(3), 64},
+        {"zero_chunk_bytes", false, 4, 8, length_format::fixed, lut_path::global, 0},
     };
     for (const Reject & c : cases) {
         retransmit::compressed_weights w;
         std::memset(&w, 0xa5, sizeof(w));
-        const cudaError_t err =
-            retransmit::compress_weights(c.null_raw ? nullptr : raw + c.offset, c.rows, c.k, c.format, c.path, w, nullptr);
+        const cudaError_t err = retransmit::compress_weights(c.null_raw ? nullptr : raw.data(), c.rows, c.k, c.format,
+                                                             c.path, c.chunk_bytes, w, nullptr);
         const bool ok = err == cudaErrorInvalidValue && is_zero(w);
         std::printf("WEIGHTS_REJECT_%s %s error=%s\n", ok ? "PASS" : "FAIL", c.name, cudaGetErrorName(err));
         pass = pass && ok;
@@ -207,7 +294,6 @@ bool rejects(bool & pass) {
     const bool ok = err == cudaSuccess && is_zero(zero);
     std::printf("WEIGHTS_FREE_ZEROED_%s error=%s\n", ok ? "PASS" : "FAIL", cudaGetErrorName(err));
     pass = pass && ok;
-    RETRANSMIT_CHECK(cudaFree(raw));
     return true;
 }
 
@@ -227,8 +313,14 @@ int main() {
     for (const auto & s : shapes) {
         for (length_format f : {length_format::fixed, length_format::adaptive}) {
             for (lut_path p : {lut_path::global, lut_path::expanded_global, lut_path::expanded_texture}) {
-                if (!run(s[0], s[1], f, p, seed++, pass)) {
-                    return 2;
+                // One row per portion; about three portions, the last one shorter, with chunk_bytes not a
+                // multiple of the row size; the whole matrix.
+                const size_t row_bytes = size_t(s[1]) * 2;
+                const size_t third = (s[0] + 2) / 3;
+                for (size_t chunk_bytes : {size_t(1), third * row_bytes + row_bytes / 2, size_t(s[0]) * row_bytes}) {
+                    if (!run(s[0], s[1], f, p, chunk_bytes, seed++, pass)) {
+                        return 2;
+                    }
                 }
             }
         }

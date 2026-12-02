@@ -513,27 +513,50 @@ uint3 fastdiv_one() {
 
 template <int block_size, int columns, bool has_fusion, bool adaptive, int read_path>
 cudaError_t launch(const mmvf_weights & x, const mmvf_operand & gate, const ggml_cuda_mm_fusion_args_device & fusion,
-                   const float * y, float * dst, int stride_col_y, int stride_col_dst, cudaStream_t stream) {
+                   const float * y, float * dst, int stride_col_y, int stride_col_dst, cudaStream_t stream,
+                   bool programmatic_launch) {
     const int nbytes_shared = warp_size * sizeof(float) + (has_fusion ? warp_size * sizeof(float) : 0);
-    retransmit_mul_mat_vec_f<nv_bfloat16, float, columns, block_size, has_fusion, false, float, adaptive, read_path>
-        <<<dim3(x.shape.rows, 1, 1), dim3(block_size, 1, 1), nbytes_shared, stream>>>(
-            nullptr, y, nullptr, fusion, dst, int(x.shape.k / 2), make_uint3(0, 0, 0), int(x.shape.k), stride_col_y / 2,
-            stride_col_dst, fastdiv_one(), 0, 0, 0, fastdiv_one(), 0, 0, 0, 0, x.operand, gate);
+    const dim3 block_nums(x.shape.rows, 1, 1);
+    const dim3 block_dims(block_size, 1, 1);
+    const auto kernel = retransmit_mul_mat_vec_f<nv_bfloat16, float, columns, block_size, has_fusion, false, float,
+                                                 adaptive, read_path>;
+    if (programmatic_launch) {
+        // The launch configuration of ggml_cuda_pdl_config.
+        cudaLaunchAttribute attr{};
+        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr.val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = block_nums;
+        cfg.blockDim = block_dims;
+        cfg.dynamicSmemBytes = size_t(nbytes_shared);
+        cfg.stream = stream;
+        cfg.attrs = &attr;
+        cfg.numAttrs = 1;
+        const cudaError_t err = cudaLaunchKernelEx(
+            &cfg, kernel, nullptr, y, nullptr, fusion, dst, int(x.shape.k / 2), make_uint3(0, 0, 0), int(x.shape.k),
+            stride_col_y / 2, stride_col_dst, fastdiv_one(), 0, 0, 0, fastdiv_one(), 0, 0, 0, 0, x.operand, gate);
+        const cudaError_t last = cudaGetLastError();
+        return err != cudaSuccess ? err : last;
+    }
+    kernel<<<block_nums, block_dims, nbytes_shared, stream>>>(
+        nullptr, y, nullptr, fusion, dst, int(x.shape.k / 2), make_uint3(0, 0, 0), int(x.shape.k), stride_col_y / 2,
+        stride_col_dst, fastdiv_one(), 0, 0, 0, fastdiv_one(), 0, 0, 0, 0, x.operand, gate);
     return cudaGetLastError();
 }
 
 template <int columns, bool has_fusion, bool adaptive, int read_path>
 cudaError_t by_block(const mmvf_weights & x, const mmvf_operand & gate, const ggml_cuda_mm_fusion_args_device & fusion,
-                     const float * y, float * dst, int stride_col_y, int stride_col_dst, cudaStream_t stream) {
+                     const float * y, float * dst, int stride_col_y, int stride_col_dst, cudaStream_t stream,
+                     bool pdl) {
     switch (x.shape.threads) {
-        case 32: return launch<32, columns, has_fusion, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream);
-        case 64: return launch<64, columns, has_fusion, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream);
-        case 96: return launch<96, columns, has_fusion, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream);
-        case 128: return launch<128, columns, has_fusion, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream);
-        case 160: return launch<160, columns, has_fusion, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream);
-        case 192: return launch<192, columns, has_fusion, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream);
-        case 224: return launch<224, columns, has_fusion, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream);
-        case 256: return launch<256, columns, has_fusion, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream);
+        case 32: return launch<32, columns, has_fusion, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream, pdl);
+        case 64: return launch<64, columns, has_fusion, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream, pdl);
+        case 96: return launch<96, columns, has_fusion, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream, pdl);
+        case 128: return launch<128, columns, has_fusion, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream, pdl);
+        case 160: return launch<160, columns, has_fusion, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream, pdl);
+        case 192: return launch<192, columns, has_fusion, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream, pdl);
+        case 224: return launch<224, columns, has_fusion, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream, pdl);
+        case 256: return launch<256, columns, has_fusion, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream, pdl);
         default: return cudaErrorInvalidValue;
     }
 }
@@ -541,19 +564,19 @@ cudaError_t by_block(const mmvf_weights & x, const mmvf_operand & gate, const gg
 template <bool adaptive, int read_path>
 cudaError_t by_columns(const mmvf_weights & x, const mmvf_operand & gate, const ggml_cuda_mm_fusion_args_device & fusion,
                        bool has_fusion, uint32_t columns, const float * y, float * dst, int stride_col_y,
-                       int stride_col_dst, cudaStream_t stream) {
+                       int stride_col_dst, cudaStream_t stream, bool pdl) {
     if (has_fusion) {
-        return by_block<1, true, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream);
+        return by_block<1, true, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream, pdl);
     }
     switch (columns) {
-        case 1: return by_block<1, false, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream);
-        case 2: return by_block<2, false, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream);
-        case 3: return by_block<3, false, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream);
-        case 4: return by_block<4, false, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream);
-        case 5: return by_block<5, false, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream);
-        case 6: return by_block<6, false, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream);
-        case 7: return by_block<7, false, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream);
-        case 8: return by_block<8, false, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream);
+        case 1: return by_block<1, false, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream, pdl);
+        case 2: return by_block<2, false, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream, pdl);
+        case 3: return by_block<3, false, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream, pdl);
+        case 4: return by_block<4, false, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream, pdl);
+        case 5: return by_block<5, false, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream, pdl);
+        case 6: return by_block<6, false, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream, pdl);
+        case 7: return by_block<7, false, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream, pdl);
+        case 8: return by_block<8, false, adaptive, read_path>(x, gate, fusion, y, dst, stride_col_y, stride_col_dst, stream, pdl);
         default: return cudaErrorInvalidValue;
     }
 }
@@ -561,17 +584,17 @@ cudaError_t by_columns(const mmvf_weights & x, const mmvf_operand & gate, const 
 template <bool adaptive>
 cudaError_t by_path(const mmvf_weights & x, const mmvf_operand & gate, const ggml_cuda_mm_fusion_args_device & fusion,
                     bool has_fusion, uint32_t columns, const float * y, float * dst, int stride_col_y, int stride_col_dst,
-                    cudaStream_t stream) {
+                    cudaStream_t stream, bool pdl) {
     switch (x.path) {
         case lut_path::global:
             return by_columns<adaptive, int(lut_path::global)>(x, gate, fusion, has_fusion, columns, y, dst, stride_col_y,
-                                                               stride_col_dst, stream);
+                                                               stride_col_dst, stream, pdl);
         case lut_path::expanded_global:
             return by_columns<adaptive, int(lut_path::expanded_global)>(x, gate, fusion, has_fusion, columns, y, dst,
-                                                                        stride_col_y, stride_col_dst, stream);
+                                                                        stride_col_y, stride_col_dst, stream, pdl);
         case lut_path::expanded_texture:
             return by_columns<adaptive, int(lut_path::expanded_texture)>(x, gate, fusion, has_fusion, columns, y, dst,
-                                                                         stride_col_y, stride_col_dst, stream);
+                                                                         stride_col_y, stride_col_dst, stream, pdl);
         default: return cudaErrorInvalidValue;
     }
 }
@@ -608,7 +631,8 @@ uint32_t mmvf_block_size(uint32_t k) {
 }
 
 cudaError_t mul_mat_vec(const mmvf_weights & x, const mmvf_fusion * fusion, const float * y, float * dst,
-                        uint32_t columns, uint32_t stride_col_y, uint32_t stride_col_dst, cudaStream_t stream) {
+                        uint32_t columns, uint32_t stride_col_y, uint32_t stride_col_dst, cudaStream_t stream,
+                        bool programmatic_launch) {
     if (!valid(x) || !y || !dst || columns == 0 || columns > mmvf_max_columns || stride_col_y < x.shape.k ||
         stride_col_y % 2 != 0 || stride_col_y > 0x7fffffffu || stride_col_dst < x.shape.rows ||
         stride_col_dst > 0x7fffffffu) {
@@ -637,8 +661,10 @@ cudaError_t mul_mat_vec(const mmvf_weights & x, const mmvf_fusion * fusion, cons
         }
     }
     return x.format == length_format::adaptive
-               ? by_path<true>(x, gate, args, has_fusion, columns, y, dst, int(stride_col_y), int(stride_col_dst), stream)
-               : by_path<false>(x, gate, args, has_fusion, columns, y, dst, int(stride_col_y), int(stride_col_dst), stream);
+               ? by_path<true>(x, gate, args, has_fusion, columns, y, dst, int(stride_col_y), int(stride_col_dst), stream,
+                               programmatic_launch)
+               : by_path<false>(x, gate, args, has_fusion, columns, y, dst, int(stride_col_y), int(stride_col_dst), stream,
+                                programmatic_launch);
 }
 
 } // namespace retransmit

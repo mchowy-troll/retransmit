@@ -47,8 +47,11 @@ struct mmvf_fusion {
 uint32_t mmvf_block_size(uint32_t k);
 
 // dst[c * stride_col_dst + r] = sum over j of x[r][j] * y[c * stride_col_y + j], for columns c < columns,
-// computed by the original llama.cpp kernel with the weights decoded on the fly.
+// computed by the original llama.cpp kernel with the weights decoded on the fly. programmatic_launch: launch
+// with programmatic stream serialization (cudaLaunchKernelEx), as llama.cpp launches the original kernel when
+// PDL is enabled; otherwise an ordinary launch.
 cudaError_t mul_mat_vec(const mmvf_weights & x, const mmvf_fusion * fusion, const float * y, float * dst,
-                        uint32_t columns, uint32_t stride_col_y, uint32_t stride_col_dst, cudaStream_t stream);
+                        uint32_t columns, uint32_t stride_col_y, uint32_t stride_col_dst, cudaStream_t stream,
+                        bool programmatic_launch);
 
 } // namespace retransmit

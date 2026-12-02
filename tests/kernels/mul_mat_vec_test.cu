@@ -243,7 +243,7 @@ bool run(const Case & c, length_format format, lut_path path, bool & pass) {
     }
     RETRANSMIT_CHECK(cudaGetLastError());
     RETRANSMIT_CHECK(retransmit::mul_mat_vec(x.mmvf, has_fusion ? &fusion : nullptr, y, dst + dst_count, c.columns,
-                                             stride_y, stride_dst, nullptr));
+                                             stride_y, stride_dst, nullptr, false));
     compare<<<256, 256>>>(reinterpret_cast<const uint32_t *>(dst), reinterpret_cast<const uint32_t *>(dst + dst_count),
                           dst_count, kUntouched, counts, counts + 1);
     RETRANSMIT_CHECK(cudaGetLastError());
@@ -287,15 +287,15 @@ bool arguments(bool & pass) {
     other_path.operand.lut = x.expanded;
     const retransmit::mmvf_fusion gate_other_path{&other_path, nullptr, nullptr, GGML_GLU_OP_SWIGLU, 0.0f};
     const bool ok =
-        retransmit::mul_mat_vec(wrong_threads, nullptr, buffer, buffer, 1, 512, 8, nullptr) == cudaErrorInvalidValue &&
-        retransmit::mul_mat_vec(x.mmvf, nullptr, buffer, buffer, 9, 512, 8, nullptr) == cudaErrorInvalidValue &&
-        retransmit::mul_mat_vec(x.mmvf, nullptr, buffer, buffer, 1, 511, 8, nullptr) == cudaErrorInvalidValue &&
-        retransmit::mul_mat_vec(x.mmvf, nullptr, buffer, buffer, 1, 512, 7, nullptr) == cudaErrorInvalidValue &&
-        retransmit::mul_mat_vec(x.mmvf, &mismatched, buffer, buffer, 1, 512, 8, nullptr) == cudaErrorInvalidValue &&
-        retransmit::mul_mat_vec(x.mmvf, &biased, buffer, buffer, 2, 512, 8, nullptr) == cudaErrorInvalidValue &&
-        retransmit::mul_mat_vec(no_texture, nullptr, buffer, buffer, 1, 512, 8, nullptr) == cudaErrorInvalidValue &&
-        retransmit::mul_mat_vec(bad_path, nullptr, buffer, buffer, 1, 512, 8, nullptr) == cudaErrorInvalidValue &&
-        retransmit::mul_mat_vec(x.mmvf, &gate_other_path, buffer, buffer, 1, 512, 8, nullptr) == cudaErrorInvalidValue;
+        retransmit::mul_mat_vec(wrong_threads, nullptr, buffer, buffer, 1, 512, 8, nullptr, false) == cudaErrorInvalidValue &&
+        retransmit::mul_mat_vec(x.mmvf, nullptr, buffer, buffer, 9, 512, 8, nullptr, false) == cudaErrorInvalidValue &&
+        retransmit::mul_mat_vec(x.mmvf, nullptr, buffer, buffer, 1, 511, 8, nullptr, false) == cudaErrorInvalidValue &&
+        retransmit::mul_mat_vec(x.mmvf, nullptr, buffer, buffer, 1, 512, 7, nullptr, false) == cudaErrorInvalidValue &&
+        retransmit::mul_mat_vec(x.mmvf, &mismatched, buffer, buffer, 1, 512, 8, nullptr, false) == cudaErrorInvalidValue &&
+        retransmit::mul_mat_vec(x.mmvf, &biased, buffer, buffer, 2, 512, 8, nullptr, false) == cudaErrorInvalidValue &&
+        retransmit::mul_mat_vec(no_texture, nullptr, buffer, buffer, 1, 512, 8, nullptr, false) == cudaErrorInvalidValue &&
+        retransmit::mul_mat_vec(bad_path, nullptr, buffer, buffer, 1, 512, 8, nullptr, false) == cudaErrorInvalidValue &&
+        retransmit::mul_mat_vec(x.mmvf, &gate_other_path, buffer, buffer, 1, 512, 8, nullptr, false) == cudaErrorInvalidValue;
     std::printf("RETRANSMIT_MMVF_ARGUMENTS,rejects_bad_calls=%d,%s\n", ok, ok ? "PASS" : "FAIL");
     pass = pass && ok;
     RETRANSMIT_CHECK(cudaFree(buffer));

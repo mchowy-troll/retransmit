@@ -199,6 +199,14 @@ __global__ void verify_offsets(const uint32_t * sizes, const uint32_t * offsets,
     }
 }
 
+// The packing pass must see the plans and sizes of the sizing pass.
+__global__ void verify_plans(const uint32_t * plans, const uint32_t * sizes, const uint32_t * expected_plans,
+                             const uint32_t * expected_sizes, uint32_t groups) {
+    for (uint32_t g = blockIdx.x * blockDim.x + threadIdx.x; g < groups; g += gridDim.x * blockDim.x) {
+        require(plans[g] == expected_plans[g] && sizes[g] == expected_sizes[g]);
+    }
+}
+
 __device__ __forceinline__ void put_bits(uint32_t * words, uint32_t position, uint32_t count, uint32_t value) {
     if (!count) {
         return;
@@ -278,96 +286,246 @@ __global__ void index_kernel(const uint32_t * offsets, uint32_t rows, uint32_t w
     }
 }
 
-template <class T> cudaError_t allocate(T ** p, size_t count) {
-    return cudaMalloc(reinterpret_cast<void **>(p), count * sizeof(T));
+template <class T> cudaError_t allocate(T ** p, size_t count, size_t & bytes) {
+    const cudaError_t err = cudaMalloc(reinterpret_cast<void **>(p), count * sizeof(T));
+    if (err == cudaSuccess) {
+        bytes += count * sizeof(T);
+    }
+    return err;
 }
 
-struct temporaries {
-    uint16_t * words = nullptr;
-    uint32_t * heads = nullptr;
-    uint32_t * lengths = nullptr;
-    uint32_t * plans = nullptr;
-    uint32_t * sizes = nullptr;
-    uint32_t * offsets = nullptr;
-    uint32_t * counts = nullptr;
+bool valid_shape(const matrix_shape & shape, length_format format) {
+    const uint64_t pair_count = uint64_t(shape.rows) * (shape.k / 2);
+    return shape.rows != 0 && shape.k != 0 && shape.k % 2 == 0 && shape.threads >= 32 && shape.threads <= 256 &&
+           shape.threads % 32 == 0 && pair_count <= max_pair_count &&
+           uint64_t(shape.rows) * shape.threads <= max_pair_count &&
+           (format == length_format::fixed || format == length_format::adaptive);
+}
 
-    ~temporaries() {
-        cudaFree(words);
-        cudaFree(heads);
-        cudaFree(lengths);
-        cudaFree(plans);
-        cudaFree(sizes);
-        cudaFree(offsets);
-        cudaFree(counts);
+uint32_t stride_of(const matrix_shape & shape) {
+    return words_per_pair * ((shape.k / 2 + shape.threads - 1) / shape.threads);
+}
+
+void release(chunked_encoder & e) {
+    for (void * p : {static_cast<void *>(e.words), static_cast<void *>(e.heads), static_cast<void *>(e.lengths),
+                     static_cast<void *>(e.chunk_plans), static_cast<void *>(e.chunk_sizes),
+                     static_cast<void *>(e.chunk_counts), static_cast<void *>(e.plans), static_cast<void *>(e.sizes),
+                     static_cast<void *>(e.offsets), static_cast<void *>(e.counts)}) {
+        cudaFree(p);
     }
-};
+    e.words = nullptr;
+    e.heads = nullptr;
+    e.lengths = nullptr;
+    e.chunk_plans = nullptr;
+    e.chunk_sizes = nullptr;
+    e.chunk_counts = nullptr;
+    e.plans = nullptr;
+    e.sizes = nullptr;
+    e.offsets = nullptr;
+    e.counts = nullptr;
+    e.temporary_bytes = 0;
+}
 
-#define RETRANSMIT_TRY(call)              \
-    do {                                  \
-        const cudaError_t err_ = (call);  \
-        if (err_ != cudaSuccess) {        \
-            free_encoded_matrix(out);     \
-            return err_;                  \
-        }                                 \
+// The next portion of the current pass: rows must be the expected size and out the session's matrix.
+bool expected_portion(const chunked_encoder & e, encoding_pass pass, const uint32_t * pairs, uint32_t rows,
+                      const model_output & model, const encoded_matrix & out) {
+    if (e.pass != pass || !pairs || !model.stats || !model.rank_of_pair || e.next_row >= e.shape.rows) {
+        return false;
+    }
+    const uint32_t remaining = e.shape.rows - e.next_row;
+    const uint32_t expected = remaining < e.max_chunk_rows ? remaining : e.max_chunk_rows;
+    return rows == expected && out.shape.rows == e.shape.rows && out.shape.k == e.shape.k &&
+           out.shape.threads == e.shape.threads && out.format == e.format && out.residual && out.row_base &&
+           out.group_offset && (pass != encoding_pass::pack || out.payload);
+}
+
+cudaError_t fail(chunked_encoder & e, encoded_matrix & out, cudaError_t err) {
+    e.pass = encoding_pass::failed;
+    free_encoded_matrix(out);
+    return err;
+}
+
+#define RETRANSMIT_TRY(call)                \
+    do {                                    \
+        const cudaError_t err_ = (call);    \
+        if (err_ != cudaSuccess) {          \
+            return fail(encoder, out, err_); \
+        }                                   \
     } while (0)
 
 } // namespace
 
-cudaError_t encode_matrix(const uint32_t * pairs, const matrix_shape & shape, length_format format,
-                          const model_output & model, encoded_matrix & out, cudaStream_t stream) {
+cudaError_t begin_chunked_encoding(const matrix_shape & shape, length_format format, uint32_t max_chunk_rows,
+                                   chunked_encoder & encoder, encoded_matrix & out) {
     out = encoded_matrix{shape, format, 0, 0, 0, nullptr, nullptr, nullptr, nullptr};
-    const uint64_t pair_count = uint64_t(shape.rows) * (shape.k / 2);
-    if (!pairs || !model.stats || !model.rank_of_pair || shape.rows == 0 || shape.k == 0 || shape.k % 2 != 0 ||
-        shape.threads < 32 || shape.threads > 256 || shape.threads % 32 != 0 || pair_count > max_pair_count ||
-        uint64_t(shape.rows) * shape.threads > max_pair_count ||
-        (format != length_format::fixed && format != length_format::adaptive)) {
+    encoder = chunked_encoder{};
+    encoder.shape = shape;
+    encoder.format = format;
+    encoder.pass = encoding_pass::failed;
+    if (!valid_shape(shape, format) || max_chunk_rows == 0) {
         return cudaErrorInvalidValue;
     }
-    const bool adaptive = format == length_format::adaptive;
+    const uint32_t chunk_rows = max_chunk_rows < shape.rows ? max_chunk_rows : shape.rows;
+    const uint64_t pair_count = uint64_t(shape.rows) * (shape.k / 2);
     const uint32_t warps = shape.threads / lanes;
     const uint32_t groups = shape.rows * warps;
+    const uint32_t chunk_groups = chunk_rows * warps;
+    const uint32_t chunk_streams = chunk_groups * lanes;
+    size_t out_bytes = 0;
+    size_t & bytes = encoder.temporary_bytes;
+    cudaError_t err = cudaSuccess;
+    const auto step = [&err](cudaError_t e) {
+        if (err == cudaSuccess) {
+            err = e;
+        }
+    };
+    step(allocate(&out.residual, pair_count, out_bytes));
+    step(allocate(&out.row_base, size_t(shape.rows) + 1, out_bytes));
+    step(allocate(&out.group_offset, groups, out_bytes));
+    step(allocate(&encoder.words, size_t(chunk_streams) * stride_of(shape), bytes));
+    step(allocate(&encoder.heads, chunk_streams, bytes));
+    step(allocate(&encoder.lengths, chunk_streams, bytes));
+    step(allocate(&encoder.chunk_plans, chunk_groups, bytes));
+    step(allocate(&encoder.chunk_sizes, chunk_groups, bytes));
+    step(allocate(&encoder.chunk_counts, 2, bytes));
+    step(allocate(&encoder.plans, groups, bytes));
+    step(allocate(&encoder.sizes, groups, bytes));
+    step(allocate(&encoder.offsets, size_t(groups) + 1, bytes));
+    step(allocate(&encoder.counts, 2, bytes));
+    if (err != cudaSuccess) {
+        release(encoder);
+        free_encoded_matrix(out);
+        return err;
+    }
+    encoder.max_chunk_rows = chunk_rows;
+    encoder.next_row = 0;
+    encoder.pass = encoding_pass::size;
+    return cudaSuccess;
+}
+
+cudaError_t size_chunk(chunked_encoder & encoder, const uint32_t * pairs, uint32_t rows, const model_output & model,
+                       encoded_matrix & out, cudaStream_t stream) {
+    if (!expected_portion(encoder, encoding_pass::size, pairs, rows, model, out)) {
+        return fail(encoder, out, cudaErrorInvalidValue);
+    }
+    const matrix_shape & shape = encoder.shape;
+    const uint32_t half = shape.k / 2;
+    const uint32_t warps = shape.threads / lanes;
+    const uint32_t groups = rows * warps;
     const uint32_t streams = groups * lanes;
-    const uint32_t stride = words_per_pair * ((shape.k / 2 + shape.threads - 1) / shape.threads);
-
-    temporaries t;
-    RETRANSMIT_TRY(allocate(&out.residual, pair_count));
-    RETRANSMIT_TRY(allocate(&out.row_base, size_t(shape.rows) + 1));
-    RETRANSMIT_TRY(allocate(&out.group_offset, groups));
-    RETRANSMIT_TRY(allocate(&t.words, size_t(streams) * stride));
-    RETRANSMIT_TRY(allocate(&t.heads, streams));
-    RETRANSMIT_TRY(allocate(&t.lengths, streams));
-    RETRANSMIT_TRY(allocate(&t.plans, groups));
-    RETRANSMIT_TRY(allocate(&t.sizes, groups));
-    RETRANSMIT_TRY(allocate(&t.offsets, size_t(groups) + 1));
-    RETRANSMIT_TRY(allocate(&t.counts, 2));
-    RETRANSMIT_TRY(cudaMemsetAsync(t.counts, 0, 2 * sizeof(uint32_t), stream));
-
-    residual_kernel<<<grid_for(pair_count), block, 0, stream>>>(pairs, uint32_t(pair_count), out.residual);
-    encode_kernel<<<grid_for(streams), block, 0, stream>>>(pairs, shape.k, shape.rows, shape.threads, model.stats,
-                                                           model.rank_of_pair, t.words, stride, t.heads, t.lengths);
-    plan_kernel<<<grid_for(groups), block, 0, stream>>>(t.lengths, groups, adaptive, t.plans, t.sizes, t.counts);
+    const uint32_t first_group = encoder.next_row * warps;
+    const uint32_t pair_count = rows * half;
+    if (encoder.next_row == 0) {
+        RETRANSMIT_TRY(cudaMemsetAsync(encoder.counts, 0, 2 * sizeof(uint32_t), stream));
+        RETRANSMIT_TRY(cudaMemsetAsync(encoder.chunk_counts, 0, 2 * sizeof(uint32_t), stream));
+    }
+    residual_kernel<<<grid_for(pair_count), block, 0, stream>>>(pairs, pair_count,
+                                                                out.residual + size_t(encoder.next_row) * half);
+    encode_kernel<<<grid_for(streams), block, 0, stream>>>(pairs, shape.k, rows, shape.threads, model.stats,
+                                                           model.rank_of_pair, encoder.words, stride_of(shape),
+                                                           encoder.heads, encoder.lengths);
+    plan_kernel<<<grid_for(groups), block, 0, stream>>>(encoder.lengths, groups,
+                                                        encoder.format == length_format::adaptive,
+                                                        encoder.plans + first_group, encoder.sizes + first_group,
+                                                        encoder.counts);
     RETRANSMIT_TRY(cudaGetLastError());
-    offsets_kernel<<<1, scan_threads, 0, stream>>>(t.sizes, groups, t.offsets);
-    verify_offsets<<<grid_for(groups), block, 0, stream>>>(t.sizes, t.offsets, groups);
+    encoder.next_row += rows;
+    if (encoder.next_row == shape.rows) {
+        encoder.pass = encoding_pass::allocate;
+    }
+    return cudaSuccess;
+}
+
+cudaError_t allocate_payload(chunked_encoder & encoder, encoded_matrix & out, cudaStream_t stream) {
+    if (encoder.pass != encoding_pass::allocate || out.payload || !out.row_base || !out.group_offset) {
+        return fail(encoder, out, cudaErrorInvalidValue);
+    }
+    const matrix_shape & shape = encoder.shape;
+    const uint32_t warps = shape.threads / lanes;
+    const uint32_t groups = shape.rows * warps;
+    offsets_kernel<<<1, scan_threads, 0, stream>>>(encoder.sizes, groups, encoder.offsets);
+    verify_offsets<<<grid_for(groups), block, 0, stream>>>(encoder.sizes, encoder.offsets, groups);
     RETRANSMIT_TRY(cudaGetLastError());
 
     uint32_t counts[2] = {};
-    RETRANSMIT_TRY(cudaMemcpyAsync(&out.payload_words, t.offsets + groups, sizeof(uint32_t), cudaMemcpyDeviceToHost,
-                                   stream));
-    RETRANSMIT_TRY(cudaMemcpyAsync(counts, t.counts, sizeof(counts), cudaMemcpyDeviceToHost, stream));
+    RETRANSMIT_TRY(cudaMemcpyAsync(&out.payload_words, encoder.offsets + groups, sizeof(uint32_t),
+                                   cudaMemcpyDeviceToHost, stream));
+    RETRANSMIT_TRY(cudaMemcpyAsync(counts, encoder.counts, sizeof(counts), cudaMemcpyDeviceToHost, stream));
     RETRANSMIT_TRY(cudaStreamSynchronize(stream));
     out.window_groups = counts[0];
     out.window_escapes = counts[1];
 
-    RETRANSMIT_TRY(allocate(&out.payload, out.payload_words));
+    size_t out_bytes = 0;
+    RETRANSMIT_TRY(allocate(&out.payload, out.payload_words, out_bytes));
     RETRANSMIT_TRY(cudaMemsetAsync(out.payload, 0, size_t(out.payload_words) * sizeof(uint32_t), stream));
-    pack_kernel<<<grid_for(streams), block, 0, stream>>>(t.words, stride, t.heads, t.lengths, t.plans, t.offsets,
-                                                         groups, adaptive, out.payload);
-    index_kernel<<<grid_for(shape.rows), block, 0, stream>>>(t.offsets, shape.rows, warps, out.row_base,
+    index_kernel<<<grid_for(shape.rows), block, 0, stream>>>(encoder.offsets, shape.rows, warps, out.row_base,
                                                              out.group_offset);
     RETRANSMIT_TRY(cudaGetLastError());
-    RETRANSMIT_TRY(cudaStreamSynchronize(stream));
+    encoder.next_row = 0;
+    encoder.pass = encoding_pass::pack;
     return cudaSuccess;
+}
+
+cudaError_t pack_chunk(chunked_encoder & encoder, const uint32_t * pairs, uint32_t rows, const model_output & model,
+                       encoded_matrix & out, cudaStream_t stream) {
+    if (!expected_portion(encoder, encoding_pass::pack, pairs, rows, model, out)) {
+        return fail(encoder, out, cudaErrorInvalidValue);
+    }
+    const matrix_shape & shape = encoder.shape;
+    const bool adaptive = encoder.format == length_format::adaptive;
+    const uint32_t warps = shape.threads / lanes;
+    const uint32_t groups = rows * warps;
+    const uint32_t streams = groups * lanes;
+    const uint32_t first_group = encoder.next_row * warps;
+    const uint32_t stride = stride_of(shape);
+    encode_kernel<<<grid_for(streams), block, 0, stream>>>(pairs, shape.k, rows, shape.threads, model.stats,
+                                                           model.rank_of_pair, encoder.words, stride, encoder.heads,
+                                                           encoder.lengths);
+    plan_kernel<<<grid_for(groups), block, 0, stream>>>(encoder.lengths, groups, adaptive, encoder.chunk_plans,
+                                                        encoder.chunk_sizes, encoder.chunk_counts);
+    verify_plans<<<grid_for(groups), block, 0, stream>>>(encoder.chunk_plans, encoder.chunk_sizes,
+                                                         encoder.plans + first_group, encoder.sizes + first_group,
+                                                         groups);
+    pack_kernel<<<grid_for(streams), block, 0, stream>>>(encoder.words, stride, encoder.heads, encoder.lengths,
+                                                         encoder.plans + first_group, encoder.offsets + first_group,
+                                                         groups, adaptive, out.payload);
+    RETRANSMIT_TRY(cudaGetLastError());
+    encoder.next_row += rows;
+    if (encoder.next_row == shape.rows) {
+        RETRANSMIT_TRY(cudaStreamSynchronize(stream));
+        encoder.pass = encoding_pass::done;
+    }
+    return cudaSuccess;
+}
+
+cudaError_t end_chunked_encoding(chunked_encoder & encoder) {
+    release(encoder);
+    encoder = chunked_encoder{};
+    encoder.pass = encoding_pass::failed;
+    return cudaSuccess;
+}
+
+#undef RETRANSMIT_TRY
+
+cudaError_t encode_matrix(const uint32_t * pairs, const matrix_shape & shape, length_format format,
+                          const model_output & model, encoded_matrix & out, cudaStream_t stream) {
+    out = encoded_matrix{shape, format, 0, 0, 0, nullptr, nullptr, nullptr, nullptr};
+    if (!pairs || !model.stats || !model.rank_of_pair || !valid_shape(shape, format)) {
+        return cudaErrorInvalidValue;
+    }
+    chunked_encoder encoder;
+    cudaError_t err = begin_chunked_encoding(shape, format, shape.rows, encoder, out);
+    if (err == cudaSuccess) {
+        err = size_chunk(encoder, pairs, shape.rows, model, out, stream);
+    }
+    if (err == cudaSuccess) {
+        err = allocate_payload(encoder, out, stream);
+    }
+    if (err == cudaSuccess) {
+        err = pack_chunk(encoder, pairs, shape.rows, model, out, stream);
+    }
+    end_chunked_encoding(encoder);
+    return err;
 }
 
 cudaError_t free_encoded_matrix(encoded_matrix & m) {
