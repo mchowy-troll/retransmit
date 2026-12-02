@@ -4,7 +4,6 @@
 
 #include "core/encoder.cuh"
 #include "core/model.cuh"
-#include "hardware/lut.cuh"
 
 #include <cstdint>
 
@@ -68,13 +67,11 @@ struct temporaries {
 
 } // namespace
 
-cudaError_t compress_weights(const void * host_raw, uint32_t rows, uint32_t k, length_format format, lut_path path,
+cudaError_t compress_weights(const void * host_raw, uint32_t rows, uint32_t k,
                              size_t max_chunk_bytes, compressed_weights & out, cudaStream_t stream) {
     out = compressed_weights{};
     const uint64_t pair_count = uint64_t(rows) * k / 2;
     if (!host_raw || rows == 0 || k == 0 || k % 2 != 0 || pair_count > max_pair_count ||
-        (format != length_format::fixed && format != length_format::adaptive) ||
-        (path != lut_path::global && path != lut_path::expanded_global && path != lut_path::expanded_texture) ||
         max_chunk_bytes == 0) {
         return cudaErrorInvalidValue;
     }
@@ -110,7 +107,7 @@ cudaError_t compress_weights(const void * host_raw, uint32_t rows, uint32_t k, l
     RETRANSMIT_TRY(t.free_workspace());
 
     // Pass 2: sizes of the encoded groups; pass 3: packing.
-    RETRANSMIT_TRY(begin_chunked_encoding(shape, format, chunk_rows, t.encoder, out.encoded));
+    RETRANSMIT_TRY(begin_chunked_encoding(shape, chunk_rows, t.encoder, out.encoded));
     t.add(t.encoder.temporary_bytes);
     for (uint32_t first = 0, portion = 0; first < rows; first += portion) {
         RETRANSMIT_TRY(load(t, first, portion));
@@ -123,22 +120,12 @@ cudaError_t compress_weights(const void * host_raw, uint32_t rows, uint32_t k, l
     }
 
     RETRANSMIT_TRY(cudaMalloc(reinterpret_cast<void **>(&out.lut), lut_entries * sizeof(lut_entry)));
-    if (path == lut_path::global) {
-        RETRANSMIT_TRY(cudaMemcpyAsync(out.lut, t.model.lut, lut_entries * sizeof(lut_entry), cudaMemcpyDeviceToDevice,
-                                       stream));
-    } else {
-        RETRANSMIT_TRY(expand_lut(t.model.lut, out.lut, stream));
-    }
-    if (path == lut_path::expanded_texture) {
-        RETRANSMIT_TRY(create_lut_texture(out.lut, &out.weights.operand.lut_texture));
-    }
+    RETRANSMIT_TRY(expand_lut(t.model.lut, out.lut, stream));
     RETRANSMIT_TRY(cudaStreamSynchronize(stream));
 
     out.weights.operand.view = view_of(out.encoded);
-    out.weights.operand.lut = path == lut_path::expanded_texture ? nullptr : out.lut;
+    out.weights.operand.lut = out.lut;
     out.weights.shape = shape;
-    out.weights.format = format;
-    out.weights.path = path;
     const uint64_t groups = uint64_t(rows) * shape.threads / lanes;
     out.device_bytes = size_t(out.encoded.payload_words) * sizeof(uint32_t) + (size_t(rows) + 1) * sizeof(uint32_t) +
                        size_t(groups) * sizeof(uint16_t) + size_t(pair_count) * sizeof(uint16_t) +
@@ -149,12 +136,6 @@ cudaError_t compress_weights(const void * host_raw, uint32_t rows, uint32_t k, l
 
 cudaError_t free_compressed_weights(compressed_weights & w) {
     cudaError_t first = free_encoded_matrix(w.encoded);
-    if (w.weights.operand.lut_texture) {
-        const cudaError_t err = destroy_lut_texture(w.weights.operand.lut_texture);
-        if (first == cudaSuccess) {
-            first = err;
-        }
-    }
     const cudaError_t err = cudaFree(w.lut);
     if (first == cudaSuccess) {
         first = err;

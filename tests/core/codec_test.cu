@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Marcin Gluziński
-// GPU round trip of src/core/encoder.cu and src/core/decoder.cuh in both length formats:
+// GPU round trip of src/core/encoder.cu and src/core/decoder.cuh:
 // every weight decodes bit-exactly, the index is consistent, every group ends exactly where its
 // streams end and all padding bits are zero, encoding is deterministic, bad shapes are rejected.
 #include "core/bf16.cuh"
@@ -18,7 +18,6 @@ namespace {
 
 using retransmit::encoded_matrix;
 using retransmit::encoded_view;
-using retransmit::length_format;
 using retransmit::matrix_shape;
 
 enum Check : int { kMismatch, kTailBits, kIndex, kRebuild, kCheckCount };
@@ -79,20 +78,17 @@ __device__ __forceinline__ void fail(unsigned long long * errors, int check) {
     atomicAdd(errors + check, 1ull);
 }
 
-template <bool Adaptive>
 __global__ void decode_kernel(encoded_view v, const retransmit::lut_entry * lut, uint32_t k, const uint32_t * expected,
                               unsigned long long * errors) {
     const uint32_t row = blockIdx.x;
     const uint32_t tid = threadIdx.x;
     const uint32_t threads = blockDim.x;
     const uint32_t half = k / 2;
-    const retransmit::memory_lut table{lut};
-    retransmit::stream_reader r = retransmit::open_stream<Adaptive>(v, row, threads, tid);
+    const uint16_t * residual_row = v.residual + size_t(row) * half;
+    retransmit::stream_reader r = retransmit::open_stream(v, row, threads, tid);
     for (uint32_t column = tid; column < half; column += threads) {
-        const uint32_t exponents = column + threads >= half ? retransmit::decode_terminal(r, table)
-                                                            : retransmit::decode_exponents(r, table);
         const size_t i = size_t(row) * half + column;
-        if (retransmit::bf16_pair_join(exponents, v.residual[i]) != expected[i]) {
+        if (retransmit::decode_pair(r, lut, residual_row, column, half, threads) != expected[i]) {
             fail(errors, kMismatch);
         }
     }
@@ -183,10 +179,9 @@ struct Case {
     uint32_t threads;
 };
 
-bool run(const Case & c, length_format format, bool & pass) {
+bool run(const Case & c, bool & pass) {
     const matrix_shape shape{c.rows, c.k, c.threads};
     const uint32_t count = c.rows * (c.k / 2);
-    const bool adaptive = format == length_format::adaptive;
     uint32_t * pairs = nullptr;
     unsigned long long * errors = nullptr;
     RETRANSMIT_CHECK(cudaMalloc(&pairs, size_t(count) * sizeof(uint32_t)));
@@ -201,17 +196,15 @@ bool run(const Case & c, length_format format, bool & pass) {
     }
     encoded_matrix a{};
     encoded_matrix b{};
-    RETRANSMIT_CHECK(retransmit::encode_matrix(pairs, shape, format, m.out, a, nullptr));
-    RETRANSMIT_CHECK(retransmit::encode_matrix(pairs, shape, format, m.out, b, nullptr));
+    RETRANSMIT_CHECK(retransmit::encode_matrix(pairs, shape, m.out, a, nullptr));
+    RETRANSMIT_CHECK(retransmit::encode_matrix(pairs, shape, m.out, b, nullptr));
+    retransmit::lut_entry * expanded = nullptr;
+    RETRANSMIT_CHECK(cudaMalloc(&expanded, retransmit::lut_entries * sizeof(*expanded)));
+    RETRANSMIT_CHECK(retransmit::expand_lut(m.out.lut, expanded, nullptr));
     const encoded_view v = retransmit::view_of(a);
-    if (adaptive) {
-        decode_kernel<true><<<c.rows, c.threads>>>(v, m.out.lut, c.k, pairs, errors);
-    } else {
-        decode_kernel<false><<<c.rows, c.threads>>>(v, m.out.lut, c.k, pairs, errors);
-    }
+    decode_kernel<<<c.rows, c.threads>>>(v, expanded, c.k, pairs, errors);
     index_kernel<<<64, 256>>>(v, c.rows, c.threads / 32, a.payload_words, errors);
-    if (a.payload_words != b.payload_words || a.window_groups != b.window_groups ||
-        a.window_escapes != b.window_escapes) {
+    if (a.payload_words != b.payload_words) {
         RETRANSMIT_CHECK(cudaMemset(errors + kRebuild, 0xff, sizeof(unsigned long long)));
     } else {
         count_differences<<<256, 256>>>(a.payload, b.payload, a.payload_words, errors + kRebuild);
@@ -222,21 +215,20 @@ bool run(const Case & c, length_format format, bool & pass) {
 
     unsigned long long got[kCheckCount];
     RETRANSMIT_CHECK(cudaMemcpy(got, errors, sizeof(got), cudaMemcpyDeviceToHost));
-    const bool stats_ok = adaptive ? (c.dataset != kOutlier || a.window_groups > 0)
-                                   : (a.window_groups == 0 && a.window_escapes == 0);
-    const bool ok = got[kMismatch] == 0 && got[kTailBits] == 0 && got[kIndex] == 0 && got[kRebuild] == 0 && stats_ok;
+    const bool ok = got[kMismatch] == 0 && got[kTailBits] == 0 && got[kIndex] == 0 && got[kRebuild] == 0;
     const uint64_t bytes = 4ull * a.payload_words + 4ull * (c.rows + 1) + 2ull * c.rows * (c.threads / 32) +
                            2ull * count + 8ull * retransmit::lut_entries;
-    std::printf("RETRANSMIT_CODEC_%s,%s,rows=%u,k=%u,threads=%u,payload_words=%u,bytes=%llu,raw_bytes=%llu,"
-                "window_groups=%u,window_escapes=%u,mismatch=%llu,tail_bits=%llu,index=%llu,rebuild=%llu,%s\n",
-                adaptive ? "ADAPTIVE" : "FIXED", c.name, c.rows, c.k, c.threads, a.payload_words,
-                (unsigned long long) bytes, 4ull * count, a.window_groups, a.window_escapes, got[kMismatch],
+    std::printf("RETRANSMIT_CODEC,%s,rows=%u,k=%u,threads=%u,payload_words=%u,bytes=%llu,raw_bytes=%llu,"
+                "mismatch=%llu,tail_bits=%llu,index=%llu,rebuild=%llu,%s\n",
+                c.name, c.rows, c.k, c.threads, a.payload_words,
+                (unsigned long long) bytes, 4ull * count, got[kMismatch],
                 got[kTailBits], got[kIndex], got[kRebuild], ok ? "PASS" : "FAIL");
     pass = pass && ok;
     RETRANSMIT_CHECK(retransmit::free_encoded_matrix(a));
     RETRANSMIT_CHECK(retransmit::free_encoded_matrix(b));
     RETRANSMIT_CHECK(cudaFree(pairs));
     RETRANSMIT_CHECK(cudaFree(errors));
+    RETRANSMIT_CHECK(cudaFree(expanded));
     return release(m);
 }
 
@@ -260,10 +252,8 @@ int main() {
     };
     bool pass = true;
     for (const Case & c : cases) {
-        for (length_format f : {length_format::fixed, length_format::adaptive}) {
-            if (!run(c, f, pass)) {
-                return 2;
-            }
+        if (!run(c, pass)) {
+            return 2;
         }
     }
 
@@ -274,7 +264,7 @@ int main() {
     const matrix_shape bad[] = {{0, 64, 32}, {4, 63, 32}, {4, 64, 48}, {4, 64, 512}, {4, 0, 32}};
     bool rejects = true;
     for (const matrix_shape & s : bad) {
-        rejects = rejects && retransmit::encode_matrix(pairs, s, length_format::fixed, any, out, nullptr) ==
+        rejects = rejects && retransmit::encode_matrix(pairs, s, any, out, nullptr) ==
                                  cudaErrorInvalidValue;
     }
     std::printf("RETRANSMIT_CODEC_ARGUMENTS,rejects_bad_shapes=%d,%s\n", rejects, rejects ? "PASS" : "FAIL");

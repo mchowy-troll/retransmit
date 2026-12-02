@@ -10,11 +10,8 @@ set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_EXTENSIONS OFF)
 
-add_library(retransmit_core STATIC src/core/model.cu src/core/encoder.cu)
+add_library(retransmit_core STATIC src/core/model.cu src/core/encoder.cu src/core/decode_rows.cu)
 target_include_directories(retransmit_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-
-add_library(retransmit_hardware STATIC src/hardware/lut.cu)
-target_link_libraries(retransmit_hardware PUBLIC retransmit_core)
 
 # Kernels derived from llama.cpp are compiled against its ggml CUDA headers, pinned to b12900.
 set(RETRANSMIT_LLAMA_CPP_DIR "" CACHE PATH "llama.cpp b12900 source tree")
@@ -33,7 +30,7 @@ set(ggml_cuda_options --use_fast_math --extended-lambda)
 
 add_library(retransmit_kernels STATIC src/kernels/mul_mat_vec.cu)
 target_include_directories(retransmit_kernels PUBLIC ${ggml_include_dirs})
-target_link_libraries(retransmit_kernels PUBLIC retransmit_core retransmit_hardware)
+target_link_libraries(retransmit_kernels PUBLIC retransmit_core)
 target_compile_options(retransmit_kernels PRIVATE ${ggml_cuda_options})
 
 add_library(retransmit_integration STATIC src/integration/weights.cu)
@@ -41,7 +38,7 @@ target_link_libraries(retransmit_integration PUBLIC retransmit_kernels)
 target_compile_options(retransmit_integration PRIVATE ${ggml_cuda_options})
 
 # The libraries are linked into shared libraries such as libggml-cuda.
-set_target_properties(retransmit_core retransmit_hardware retransmit_kernels retransmit_integration
+set_target_properties(retransmit_core retransmit_kernels retransmit_integration
                       PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # Tests only when retrANSMIT is the top-level project, not when it is included with add_subdirectory.
@@ -61,9 +58,13 @@ add_executable(retransmit_codec_test tests/core/codec_test.cu)
 target_link_libraries(retransmit_codec_test PRIVATE retransmit_core)
 add_test(NAME codec COMMAND retransmit_codec_test)
 
-add_executable(retransmit_lut_test tests/hardware/lut_test.cu)
-target_link_libraries(retransmit_lut_test PRIVATE retransmit_hardware)
+add_executable(retransmit_lut_test tests/core/lut_test.cu)
+target_link_libraries(retransmit_lut_test PRIVATE retransmit_core)
 add_test(NAME lut COMMAND retransmit_lut_test)
+
+add_executable(retransmit_decode_rows_test tests/core/decode_rows_test.cu)
+target_link_libraries(retransmit_decode_rows_test PRIVATE retransmit_core)
+add_test(NAME decode_rows COMMAND retransmit_decode_rows_test)
 
 # The original kernel for the tests: mmvf.cu up to its host-side launch code, unmodified.
 file(READ "${upstream_mmvf}" upstream_mmvf_text)

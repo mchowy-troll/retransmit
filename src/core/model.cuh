@@ -70,4 +70,7 @@ cudaError_t add_to_histogram(const uint32_t * pairs, uint32_t pair_count, const 
 cudaError_t finish_model(const model_workspace & workspace, uint32_t total_pair_count, const model_output & output,
                          cudaStream_t stream);
 
+// Moves pair exponents to their BF16 bit positions; lut and expanded are distinct device buffers.
+cudaError_t expand_lut(const lut_entry * lut, lut_entry * expanded, cudaStream_t stream);
+
 } // namespace retransmit

@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Marcin Gluziński
-// GPU qualification of src/hardware/lut.cu: every entry of the expanded LUT against its definition, with the
-// exponent bits taken from bf16_pair_join(symbol, 0), and every texture read against the read from memory.
-#include "hardware/lut.cuh"
-
+// Checks every entry of the expanded LUT, taking the expected exponent bits from bf16_pair_join(symbol, 0).
 #include "core/bf16.cuh"
-#include "core/decoder.cuh"
 #include "core/model.cuh"
 
 #include <cuda_runtime.h>
@@ -59,19 +55,17 @@ enum Counter : int {
     kSingleMismatch,
     kPairMismatch,
     kTerminalMismatch,
-    kTextureMismatch,
     kCounterCount
 };
 
-__global__ void check_kernel(const lut_entry * lut, const lut_entry * expanded, cudaTextureObject_t texture,
+__global__ void check_kernel(const lut_entry * lut, const lut_entry * expanded,
                              unsigned long long * counters) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= retransmit::lut_entries) {
         return;
     }
     const lut_entry original = lut[i];
-    const lut_entry got = retransmit::memory_lut{expanded}(i);
-    const lut_entry fetched = retransmit::texture_lut{texture}(i);
+    const lut_entry got = expanded[i];
     const bool escape = i >= retransmit::lut_pair_base && i < retransmit::lut_terminal_base &&
                         original.symbol == retransmit::escape_symbol;
     const uint32_t expected = i < retransmit::lut_pair_base || escape ? original.symbol
@@ -86,9 +80,6 @@ __global__ void check_kernel(const lut_entry * lut, const lut_entry * expanded, 
     }
     if (wrong) {
         atomicAdd(counters + region, 1ull);
-    }
-    if (fetched.fd != got.fd || fetched.symbol != got.symbol) {
-        atomicAdd(counters + kTextureMismatch, 1ull);
     }
 }
 
@@ -128,22 +119,18 @@ bool run(const Set & set, bool & pass) {
     RETRANSMIT_CHECK(cudaGetLastError());
     RETRANSMIT_CHECK(retransmit::build_model(pairs, set.pair_count, workspace, model, nullptr));
     RETRANSMIT_CHECK(retransmit::expand_lut(model.lut, expanded, nullptr));
-    cudaTextureObject_t texture = 0;
-    RETRANSMIT_CHECK(retransmit::create_lut_texture(expanded, &texture));
-    check_kernel<<<(retransmit::lut_entries + 255) / 256, 256>>>(model.lut, expanded, texture, counters);
+    check_kernel<<<(retransmit::lut_entries + 255) / 256, 256>>>(model.lut, expanded, counters);
     RETRANSMIT_CHECK(cudaGetLastError());
     RETRANSMIT_CHECK(cudaDeviceSynchronize());
     unsigned long long got[kCounterCount];
     RETRANSMIT_CHECK(cudaMemcpy(got, counters, sizeof(got), cudaMemcpyDeviceToHost));
     const bool ok = got[kChecked] == retransmit::lut_entries && (got[kEscapeEntries] != 0) == set.escapes &&
-                    got[kSingleMismatch] == 0 && got[kPairMismatch] == 0 && got[kTerminalMismatch] == 0 &&
-                    got[kTextureMismatch] == 0;
+                    got[kSingleMismatch] == 0 && got[kPairMismatch] == 0 && got[kTerminalMismatch] == 0;
     std::printf("RETRANSMIT_LUT_%s,pairs=%u,checked=%llu,escape_entries=%llu,single_mismatch=%llu,pair_mismatch=%llu,"
-                "terminal_mismatch=%llu,texture_mismatch=%llu,%s\n",
+                "terminal_mismatch=%llu,%s\n",
                 set.name, set.pair_count, got[kChecked], got[kEscapeEntries], got[kSingleMismatch], got[kPairMismatch],
-                got[kTerminalMismatch], got[kTextureMismatch], ok ? "PASS" : "FAIL");
+                got[kTerminalMismatch], ok ? "PASS" : "FAIL");
     pass = pass && ok;
-    RETRANSMIT_CHECK(retransmit::destroy_lut_texture(texture));
     for (void * p : {static_cast<void *>(pairs), static_cast<void *>(workspace.partitions),
                      static_cast<void *>(workspace.histogram), static_cast<void *>(model.stats),
                      static_cast<void *>(model.rank_of_pair), static_cast<void *>(model.lut),
@@ -156,13 +143,9 @@ bool run(const Set & set, bool & pass) {
 bool arguments(bool & pass) {
     lut_entry * buffer = nullptr;
     RETRANSMIT_CHECK(cudaMalloc(&buffer, 2 * retransmit::lut_entries * sizeof(lut_entry)));
-    cudaTextureObject_t texture = 0;
     const bool ok = retransmit::expand_lut(nullptr, buffer, nullptr) == cudaErrorInvalidValue &&
                     retransmit::expand_lut(buffer, nullptr, nullptr) == cudaErrorInvalidValue &&
-                    retransmit::expand_lut(buffer, buffer, nullptr) == cudaErrorInvalidValue &&
-                    retransmit::create_lut_texture(nullptr, &texture) == cudaErrorInvalidValue &&
-                    retransmit::create_lut_texture(buffer, nullptr) == cudaErrorInvalidValue &&
-                    retransmit::destroy_lut_texture(0) == cudaErrorInvalidValue && texture == 0;
+                    retransmit::expand_lut(buffer, buffer, nullptr) == cudaErrorInvalidValue;
     std::printf("RETRANSMIT_LUT_ARGUMENTS,rejects_bad_calls=%d,%s\n", ok, ok ? "PASS" : "FAIL");
     pass = pass && ok;
     RETRANSMIT_CHECK(cudaGetLastError());
