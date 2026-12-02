@@ -79,7 +79,7 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/upstream_mmvf_kernel.cuh" "${u
 
 add_executable(retransmit_mul_mat_vec_test tests/kernels/mul_mat_vec_test.cu)
 target_include_directories(retransmit_mul_mat_vec_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
-target_link_libraries(retransmit_mul_mat_vec_test PRIVATE retransmit_kernels)
+target_link_libraries(retransmit_mul_mat_vec_test PRIVATE retransmit_integration)
 target_compile_options(retransmit_mul_mat_vec_test PRIVATE ${ggml_cuda_options})
 add_test(NAME mul_mat_vec COMMAND retransmit_mul_mat_vec_test)
 

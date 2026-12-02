@@ -10,6 +10,7 @@
 #include "core/bf16.cuh"
 #include "core/encoder.cuh"
 #include "core/model.cuh"
+#include "integration/weights.cuh"
 #include "kernels/mul_mat_vec.cuh"
 
 #include <cuda_runtime.h>
@@ -17,6 +18,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
+#include <type_traits>
+#include <vector>
 
 namespace {
 
@@ -269,6 +272,202 @@ bool arguments(bool & pass) {
     return release(x);
 }
 
+constexpr uint32_t kExpertCount = 9;
+
+struct ExpertCase {
+    const char * name;
+    uint32_t tokens;
+    uint32_t used;
+    uint32_t channels_y;
+    bool repeated;
+    bool gate;
+    bool bias;
+};
+
+struct ExpertInputs {
+    uint32_t rows;
+    uint32_t k;
+    uint32_t stride_channel_y;
+    uint32_t stride_channel_dst;
+    uint32_t stride_col_y;
+    uint32_t stride_col_dst;
+    uint32_t ids_stride;
+    const nv_bfloat16 * raw;
+    const float * y;
+    const int32_t * ids;
+    const ggml_cuda_mm_fusion_args_device & fusion;
+};
+
+__global__ void generate_ids(int32_t * ids, uint32_t tokens, uint32_t used, uint32_t stride, bool repeated) {
+    const uint32_t i = threadIdx.x;
+    if (i < tokens * used) {
+        const uint32_t token = i / used;
+        const uint32_t slot = i % used;
+        ids[token * stride + slot] = (2 * token + 7 * (repeated ? slot / 2 : slot) + 8) % kExpertCount;
+    }
+}
+
+template <int block_size, bool has_fusion, bool multi_token>
+void original_expert_kernel(const ExpertCase & c, const ExpertInputs & in, float * dst) {
+    const int shared = 32 * sizeof(float) * (has_fusion ? 2 : 1);
+    uint32_t shift = 0;
+    while ((1u << shift) < c.channels_y) {
+        ++shift;
+    }
+    const uint32_t multiplier = uint32_t((uint64_t{1} << 32) * ((1u << shift) - c.channels_y) / c.channels_y + 1);
+    const uint3 divisor = make_uint3(multiplier, shift, c.channels_y);
+    mul_mat_vec_f<nv_bfloat16, float, 1, block_size, has_fusion, multi_token>
+        <<<dim3(in.rows, c.used, c.tokens), dim3(block_size), shared>>>(
+            in.raw, in.y, in.ids, in.fusion, dst, in.k / 2, divisor, in.k,
+            in.stride_col_y / 2, in.stride_col_dst, make_uint3(0, 0, 0), in.rows * in.k, in.stride_channel_y,
+            in.stride_channel_dst, make_uint3(1, 0, 1), 0, 0, 0, in.ids_stride);
+}
+
+bool run_experts(const ExpertCase & c, const uint32_t * raw, const uint32_t * raw_gate,
+                 const retransmit::mmvf_experts & x, const retransmit::mmvf_experts & gate, bool & pass) {
+    const uint32_t rows = x.shape.rows;
+    const uint32_t k = x.shape.k;
+    const uint32_t stride_channel_y = k + 2;
+    const uint32_t stride_channel_dst = rows + 7;
+    const uint32_t stride_col_y = stride_channel_y * c.channels_y + 6;
+    const uint32_t stride_col_dst = stride_channel_dst * c.used + 3;
+    const uint32_t ids_stride = c.used + 2;
+    const uint32_t dst_count = c.tokens * stride_col_dst;
+    const uint32_t bias_count = kExpertCount * stride_channel_dst;
+    float * y = nullptr;
+    float * dst = nullptr;
+    float * bias = nullptr;
+    int32_t * ids = nullptr;
+    unsigned long long * counts = nullptr;
+    RETRANSMIT_CHECK(cudaMalloc(&y, c.tokens * stride_col_y * sizeof(float)));
+    RETRANSMIT_CHECK(cudaMalloc(&dst, 2 * dst_count * sizeof(float)));
+    RETRANSMIT_CHECK(cudaMalloc(&ids, c.tokens * ids_stride * sizeof(int32_t)));
+    RETRANSMIT_CHECK(cudaMalloc(&counts, 2 * sizeof(unsigned long long)));
+    RETRANSMIT_CHECK(cudaMemset(dst, 0x7f, 2 * dst_count * sizeof(float)));
+    RETRANSMIT_CHECK(cudaMemset(counts, 0, 2 * sizeof(unsigned long long)));
+    generate_floats<<<128, 256>>>(y, c.tokens * stride_col_y, 437);
+    generate_ids<<<1, 64>>>(ids, c.tokens, c.used, ids_stride, c.repeated);
+    if (c.bias) {
+        RETRANSMIT_CHECK(cudaMalloc(&bias, 2 * bias_count * sizeof(float)));
+        generate_floats<<<128, 256>>>(bias, 2 * bias_count, 301);
+    }
+
+    ggml_cuda_mm_fusion_args_device fusion{};
+    fusion.gate = c.gate ? raw_gate : nullptr;
+    fusion.x_bias = bias;
+    fusion.gate_bias = c.gate && c.bias ? bias + bias_count : nullptr;
+    fusion.glu_op = GGML_GLU_OP_SWIGLU;
+    const ExpertInputs in{rows, k, stride_channel_y, stride_channel_dst, stride_col_y, stride_col_dst, ids_stride,
+                          reinterpret_cast<const nv_bfloat16 *>(raw), y, ids, fusion};
+    // The test shapes use the 32-, 224- and 256-thread instances.
+    const auto original = [&](auto block) {
+        if (c.tokens > 1) {
+            original_expert_kernel<block.value, false, true>(c, in, dst);
+        } else if (c.gate || c.bias) {
+            original_expert_kernel<block.value, true, false>(c, in, dst);
+        } else {
+            original_expert_kernel<block.value, false, false>(c, in, dst);
+        }
+    };
+    switch (x.shape.threads) {
+        case 32: original(std::integral_constant<int, 32>{}); break;
+        case 224: original(std::integral_constant<int, 224>{}); break;
+        case 256: original(std::integral_constant<int, 256>{}); break;
+        default: std::fprintf(stderr, "missing reference for %u threads\n", x.shape.threads); return false;
+    }
+    RETRANSMIT_CHECK(cudaGetLastError());
+    RETRANSMIT_CHECK(retransmit::mul_mat_vec_experts(x, c.gate ? &gate : nullptr, bias,
+        static_cast<const float *>(fusion.gate_bias), fusion.glu_op, 0.0f, ids, y, dst + dst_count, c.tokens,
+        c.channels_y, c.used, stride_col_y, stride_col_dst, stride_channel_y, stride_channel_dst, ids_stride,
+        nullptr, false));
+    compare<<<256, 256>>>(reinterpret_cast<const uint32_t *>(dst), reinterpret_cast<const uint32_t *>(dst + dst_count),
+                          dst_count, kUntouched, counts, counts + 1);
+    unsigned long long got[2];
+    RETRANSMIT_CHECK(cudaMemcpy(got, counts, sizeof(got), cudaMemcpyDeviceToHost));
+    const uint64_t expected = uint64_t(rows) * c.tokens * c.used;
+    const bool ok = got[0] == 0 && got[1] == expected;
+    std::printf("RETRANSMIT_MMVF_MOE,%s,rows=%u,k=%u,tokens=%u,used=%u,y_channels=%u,mismatch=%llu,written=%llu,"
+                "expected_written=%llu,%s\n", c.name, rows, k, c.tokens, c.used, c.channels_y, got[0], got[1],
+                static_cast<unsigned long long>(expected), ok ? "PASS" : "FAIL");
+    pass = pass && ok;
+    RETRANSMIT_CHECK(cudaFree(y));
+    RETRANSMIT_CHECK(cudaFree(dst));
+    RETRANSMIT_CHECK(cudaFree(ids));
+    RETRANSMIT_CHECK(cudaFree(counts));
+    RETRANSMIT_CHECK(cudaFree(bias));
+    return true;
+}
+
+void expert_rejections(const retransmit::mmvf_experts & x, const uint32_t * raw, bool & pass) {
+    const float * y = reinterpret_cast<const float *>(raw);
+    float * dst = const_cast<float *>(y);
+    const int32_t * ids = reinterpret_cast<const int32_t *>(raw);
+    const auto call = [&](const retransmit::mmvf_experts & w, const retransmit::mmvf_experts * gate,
+                          const int32_t * selection, uint32_t columns, uint32_t used, uint32_t ids_stride) {
+        return retransmit::mul_mat_vec_experts(w, gate, nullptr, nullptr, GGML_GLU_OP_SWIGLU, 0.0f, selection,
+            y, dst, columns, 1, used, x.shape.k, x.shape.rows, x.shape.k, x.shape.rows, ids_stride, nullptr, false);
+    };
+    auto no_table = x;
+    no_table.operands = nullptr;
+    auto empty = x;
+    empty.count = 0;
+    auto bad_threads = x;
+    bad_threads.shape.threads += 32;
+    auto different_gate = x;
+    different_gate.shape.rows++;
+    const struct { const char * name; cudaError_t status; } rejects[] = {
+        {"null_operands", call(no_table, nullptr, ids, 1, 1, 1)},
+        {"zero_expert_count", call(empty, nullptr, ids, 1, 1, 1)},
+        {"bad_threads", call(bad_threads, nullptr, ids, 1, 1, 1)},
+        {"different_gate_shape", call(x, &different_gate, ids, 1, 1, 1)},
+        {"different_gate_count", call(x, &empty, ids, 1, 1, 1)},
+        {"null_ids", call(x, nullptr, nullptr, 1, 1, 1)},
+        {"zero_tokens", call(x, nullptr, ids, 0, 1, 1)},
+        {"too_many_tokens", call(x, nullptr, ids, 9, 1, 1)},
+        {"multi_token_fusion", call(x, &x, ids, 2, 1, 1)},
+        {"zero_used", call(x, nullptr, ids, 1, 0, 1)},
+        {"short_ids_stride", call(x, nullptr, ids, 1, 1, 0)},
+    };
+    for (const auto & reject : rejects) {
+        const bool ok = reject.status == cudaErrorInvalidValue;
+        std::printf("RETRANSMIT_MMVF_MOE_REJECT,%s,%s\n", reject.name, ok ? "PASS" : "FAIL");
+        pass = pass && ok;
+    }
+}
+
+bool expert_shape(uint32_t rows, uint32_t k, std::initializer_list<ExpertCase> cases, bool & pass,
+                  bool check_rejections = false) {
+    const uint32_t pairs = rows * (k / 2) * kExpertCount;
+    std::vector<uint32_t> host(pairs);
+    uint32_t * raw = nullptr;
+    uint32_t * raw_gate = nullptr;
+    retransmit::compressed_experts x{};
+    retransmit::compressed_experts gate{};
+    RETRANSMIT_CHECK(cudaMalloc(&raw, pairs * sizeof(uint32_t)));
+    generate_weights<<<1024, 256>>>(raw, pairs, kConcentrated, 101);
+    RETRANSMIT_CHECK(cudaMemcpy(host.data(), raw, pairs * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    RETRANSMIT_CHECK(retransmit::compress_experts(host.data(), rows, k, kExpertCount, size_t(8) << 20, x, nullptr));
+    for (const auto & c : cases) {
+        if (c.gate && !raw_gate) {
+            RETRANSMIT_CHECK(cudaMalloc(&raw_gate, pairs * sizeof(uint32_t)));
+            generate_weights<<<1024, 256>>>(raw_gate, pairs, kConcentrated, 199);
+            RETRANSMIT_CHECK(cudaMemcpy(host.data(), raw_gate, pairs * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            RETRANSMIT_CHECK(retransmit::compress_experts(host.data(), rows, k, kExpertCount, size_t(8) << 20, gate, nullptr));
+        }
+        if (!run_experts(c, raw, raw_gate, x.experts, gate.experts, pass)) {
+            return false;
+        }
+    }
+    if (check_rejections) {
+        expert_rejections(x.experts, raw, pass);
+    }
+    RETRANSMIT_CHECK(retransmit::free_compressed_experts(gate));
+    RETRANSMIT_CHECK(retransmit::free_compressed_experts(x));
+    RETRANSMIT_CHECK(cudaFree(raw));
+    RETRANSMIT_CHECK(cudaFree(raw_gate));
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -300,7 +499,13 @@ int main() {
             return 2;
         }
     }
-    if (!arguments(pass)) {
+    if (!arguments(pass) ||
+        !expert_shape(896, 2304, {{"1x1", 1, 1, 1, false, false, false}, {"1x2", 1, 2, 1, false, false, false},
+                                 {"1x8", 1, 8, 1, false, false, false}, {"SWIGLU", 1, 8, 1, false, true, false},
+                                 {"SWIGLU_BIASED", 1, 8, 1, true, true, true}}, pass) ||
+        !expert_shape(2304, 896, {{"2x8", 2, 8, 8, false, false, false}, {"4x8", 4, 8, 8, true, false, false},
+                                 {"8x8", 8, 8, 8, false, false, false}}, pass) ||
+        !expert_shape(9, 34, {{"SMALL_BIAS", 1, 8, 3, true, false, true}}, pass, true)) {
         return 2;
     }
     std::printf("RETRANSMIT_MMVF_%s\n", pass ? "PASS" : "FAIL");

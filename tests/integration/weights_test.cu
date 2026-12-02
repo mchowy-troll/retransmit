@@ -9,6 +9,7 @@
 // upstream_mmvf_kernel.cuh is generated at configure time from llama.cpp ggml/src/ggml-cuda/mmvf.cu.
 #include "upstream_mmvf_kernel.cuh"
 
+#include "core/decode_rows.cuh"
 #include "core/encoder.cuh"
 #include "core/model.cuh"
 #include "integration/weights.cuh"
@@ -273,6 +274,96 @@ bool rejects(bool & pass) {
     return true;
 }
 
+bool empty(const retransmit::compressed_experts & w) {
+    return !w.matrices && !w.operands && !w.experts.operands && w.experts.count == 0 &&
+           w.experts.shape.rows == 0 && w.experts.shape.k == 0 && w.experts.shape.threads == 0 &&
+           w.device_bytes == 0 && w.peak_temporary_bytes == 0;
+}
+
+bool run_experts(uint32_t rows, uint32_t k, bool & pass) {
+    constexpr uint32_t count = 4;
+    constexpr size_t chunk = size_t(8) << 20;
+    constexpr size_t limit = size_t(64) << 20;
+    const uint32_t elements = rows * k;
+    uint16_t * raw = nullptr;
+    uint16_t * decoded = nullptr;
+    cudaStream_t stream = nullptr;
+    RETRANSMIT_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    RETRANSMIT_CHECK(cudaMalloc(&raw, size_t(count) * elements * sizeof(uint16_t)));
+    RETRANSMIT_CHECK(cudaMalloc(&decoded, size_t(elements) * sizeof(uint16_t)));
+    for (uint32_t i = 0; i < count; ++i) {
+        generate_weights<<<1024, 256, 0, stream>>>(raw + size_t(i) * elements, elements, 7 + i);
+    }
+    RETRANSMIT_CHECK(cudaStreamSynchronize(stream));
+    std::vector<uint16_t> host(size_t(count) * elements);
+    RETRANSMIT_CHECK(cudaMemcpy(host.data(), raw, host.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+
+    retransmit::compressed_experts w{};
+    RETRANSMIT_CHECK(retransmit::compress_experts(host.data(), rows, k, count, chunk, w, stream));
+    size_t bytes = count * sizeof(retransmit::mmvf_operand);
+    size_t peak = 0;
+    bool layout = w.matrices && w.operands && w.experts.operands == w.operands && w.experts.count == count &&
+                  w.experts.shape.rows == rows && w.experts.shape.k == k &&
+                  w.experts.shape.threads == retransmit::mmvf_block_size(k);
+    retransmit::mmvf_operand table[count];
+    RETRANSMIT_CHECK(cudaMemcpy(table, w.operands, sizeof(table), cudaMemcpyDeviceToHost));
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto & matrix = w.matrices[i];
+        const auto & operand = matrix.weights.operand;
+        bytes += matrix.device_bytes;
+        if (peak < matrix.peak_temporary_bytes) {
+            peak = matrix.peak_temporary_bytes;
+        }
+        layout = layout && table[i].lut == operand.lut && table[i].view.payload == operand.view.payload &&
+                 table[i].view.payload_words == operand.view.payload_words && table[i].view.row_base == operand.view.row_base &&
+                 table[i].view.group_offset == operand.view.group_offset && table[i].view.residual == operand.view.residual;
+        RETRANSMIT_CHECK(retransmit::decode_rows(table[i].view, table[i].lut, w.experts.shape, 0, rows, decoded, stream));
+        RETRANSMIT_CHECK(cudaStreamSynchronize(stream));
+        const bool ok = same_device_bytes(raw + size_t(i) * elements, decoded, elements);
+        std::printf("EXPERT_WEIGHTS_DECODE_%s rows=%u k=%u expert=%u bf16_words=%u\n",
+                    ok ? "PASS" : "FAIL", rows, k, i, elements);
+        pass = pass && ok;
+    }
+    const bool accounting = layout && bytes == w.device_bytes && peak == w.peak_temporary_bytes && peak > 0 && peak <= limit;
+    RETRANSMIT_CHECK(retransmit::free_compressed_experts(w));
+    const bool ok = accounting && empty(w);
+    std::printf("EXPERT_WEIGHTS_%s rows=%u k=%u experts=%u device_bytes=%zu peak_temporary=%zu zeroed=%d\n",
+                ok ? "PASS" : "FAIL", rows, k, count, bytes, peak, empty(w));
+    pass = pass && ok;
+    RETRANSMIT_CHECK(cudaFree(raw));
+    RETRANSMIT_CHECK(cudaFree(decoded));
+    RETRANSMIT_CHECK(cudaStreamDestroy(stream));
+    return true;
+}
+
+bool reject_experts(bool & pass) {
+    const uint16_t raw[8]{};
+    const struct { const char * name; const void * data; uint32_t rows, k, count; size_t chunk; } invalid[] = {
+        {"null_raw", nullptr, 1, 2, 4, 64},
+        {"zero_rows", raw, 0, 2, 4, 64},
+        {"zero_k", raw, 1, 0, 4, 64},
+        {"odd_k", raw, 1, 3, 4, 64},
+        {"zero_count", raw, 1, 2, 0, 64},
+        {"zero_chunk", raw, 1, 2, 4, 0},
+        {"too_many_pairs", raw, 65536, 65536, 4, 64},
+        {"temporary_limit", raw, 1, 40'000'000, 4, size_t(8) << 20},
+    };
+    for (const auto & c : invalid) {
+        retransmit::compressed_experts w;
+        std::memset(&w, 0xa5, sizeof(w));
+        const auto err = retransmit::compress_experts(c.data, c.rows, c.k, c.count, c.chunk, w, nullptr);
+        const bool ok = err == cudaErrorInvalidValue && empty(w);
+        std::printf("EXPERT_WEIGHTS_REJECT_%s %s error=%s\n", ok ? "PASS" : "FAIL", c.name, cudaGetErrorName(err));
+        pass = pass && ok;
+    }
+    retransmit::compressed_experts w{};
+    RETRANSMIT_CHECK(retransmit::free_compressed_experts(w));
+    const bool ok = empty(w);
+    std::printf("EXPERT_WEIGHTS_FREE_ZEROED_%s\n", ok ? "PASS" : "FAIL");
+    pass = pass && ok;
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -298,7 +389,8 @@ int main() {
         }
         seed += 15;
     }
-    if (!rejects(pass)) {
+    if (!rejects(pass) || !run_experts(9, 34, pass) || !run_experts(896, 2304, pass) ||
+        !run_experts(2304, 896, pass) || !reject_experts(pass)) {
         return 2;
     }
     std::printf("WEIGHTS_%s\n", pass ? "ALL_PASS" : "ALL_FAIL");

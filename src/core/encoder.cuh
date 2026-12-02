@@ -70,7 +70,7 @@ struct chunked_encoder {
 // with a wrong portion size returns cudaErrorInvalidValue. On any error out is released and the session
 // fails; end_chunked_encoding releases the session buffers in every state and never touches out.
 cudaError_t begin_chunked_encoding(const matrix_shape & shape, uint32_t max_chunk_rows,
-                                   chunked_encoder & encoder, encoded_matrix & out);
+                                   chunked_encoder & encoder, encoded_matrix & out, size_t max_temporary_bytes = SIZE_MAX);
 cudaError_t size_chunk(chunked_encoder & encoder, const uint32_t * pairs, uint32_t rows, const model_output & model,
                        encoded_matrix & out, cudaStream_t stream);
 cudaError_t allocate_payload(chunked_encoder & encoder, encoded_matrix & out, cudaStream_t stream);

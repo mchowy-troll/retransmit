@@ -26,6 +26,13 @@ struct mmvf_weights {
     matrix_shape shape;
 };
 
+// Weights of a mixture of experts: count matrices of one shape, operands in device memory.
+struct mmvf_experts {
+    const mmvf_operand * operands;
+    uint32_t count;
+    matrix_shape shape;
+};
+
 // Fused epilogue of the original kernel, available for a single activation column.
 struct mmvf_fusion {
     const mmvf_weights * gate;
@@ -45,5 +52,13 @@ uint32_t mmvf_block_size(uint32_t k);
 cudaError_t mul_mat_vec(const mmvf_weights & x, const mmvf_fusion * fusion, const float * y, float * dst,
                         uint32_t columns, uint32_t stride_col_y, uint32_t stride_col_dst, cudaStream_t stream,
                         bool programmatic_launch);
+
+// MUL_MAT_ID uses strides in elements. One token is required when the epilogue is fused.
+cudaError_t mul_mat_vec_experts(const mmvf_experts & x, const mmvf_experts * gate, const float * x_bias,
+                                const float * gate_bias, ggml_glu_op glu_op, float glu_limit, const int32_t * ids,
+                                const float * y, float * dst, uint32_t ncols_dst, uint32_t nchannels_y,
+                                uint32_t nchannels_dst, uint32_t stride_col_y, uint32_t stride_col_dst,
+                                uint32_t stride_channel_y, uint32_t stride_channel_dst, uint32_t ids_stride,
+                                cudaStream_t stream, bool programmatic_launch);
 
 } // namespace retransmit

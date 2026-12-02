@@ -295,7 +295,7 @@ cudaError_t fail(chunked_encoder & e, encoded_matrix & out, cudaError_t err) {
 } // namespace
 
 cudaError_t begin_chunked_encoding(const matrix_shape & shape, uint32_t max_chunk_rows,
-                                   chunked_encoder & encoder, encoded_matrix & out) {
+                                   chunked_encoder & encoder, encoded_matrix & out, size_t max_temporary_bytes) {
     out = encoded_matrix{shape, 0, nullptr, nullptr, nullptr, nullptr};
     encoder = chunked_encoder{};
     encoder.shape = shape;
@@ -309,6 +309,14 @@ cudaError_t begin_chunked_encoding(const matrix_shape & shape, uint32_t max_chun
     const uint32_t groups = shape.rows * warps;
     const uint32_t chunk_groups = chunk_rows * warps;
     const uint32_t chunk_streams = chunk_groups * lanes;
+    const size_t temporary = size_t(chunk_streams) * (stride_of(shape) * sizeof(*encoder.words) +
+                             sizeof(*encoder.heads) + sizeof(*encoder.lengths)) +
+                             size_t(chunk_groups) * (sizeof(*encoder.chunk_plans) + sizeof(*encoder.chunk_sizes)) +
+                             size_t(groups) * (sizeof(*encoder.plans) + sizeof(*encoder.sizes)) +
+                             (size_t(groups) + 1) * sizeof(*encoder.offsets);
+    if (temporary > max_temporary_bytes) {
+        return cudaErrorInvalidValue;
+    }
     size_t out_bytes = 0;
     size_t & bytes = encoder.temporary_bytes;
     cudaError_t err = cudaSuccess;

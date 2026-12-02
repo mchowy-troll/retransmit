@@ -33,13 +33,15 @@ __device__ __forceinline__ nv_bfloat162 decode_operand(stream_reader & r, const 
 } // namespace retransmit
 
 template <typename T, typename type_acc, int ncols_dst, int block_size, bool has_fusion = false, bool is_multi_token_id = false,
-    typename T_y = float>
+    typename T_y = float, bool has_experts = false>
 static __global__ void retransmit_mul_mat_vec_f(
         const T * x_ptr, const T_y * y_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
         const int ncols2, const uint3 nchannels_y, const int stride_row, const int stride_col_y2, const int stride_col_dst,
         const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-        const int ids_stride, const retransmit::mmvf_operand x_op, const retransmit::mmvf_operand gate_op) {
+        const int ids_stride, retransmit::mmvf_operand x_op, retransmit::mmvf_operand gate_op,
+        const retransmit::mmvf_operand * x_experts, const retransmit::mmvf_operand * gate_experts,
+        const uint32_t expert_count) {
     static_assert(std::is_same_v<T_y, float> || (std::is_same_v<T_y, nv_bfloat16> &&
         (std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, ggml_fp8_e4m3_t>)), "a BF16 src1 needs BF16 or FP8 weights");
     using T_y2 = std::conditional_t<std::is_same_v<T_y, nv_bfloat16>, nv_bfloat162, float2>; // a pair of src1 values
@@ -77,9 +79,22 @@ static __global__ void retransmit_mul_mat_vec_f(
 
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
 
-    // retrANSMIT: BF16 weights are decoded from x_op; only contiguous two-dimensional matrices are supported.
-    static_assert(std::is_same_v<T, nv_bfloat16> && !is_multi_token_id, "retrANSMIT supports contiguous BF16 weights");
-    retransmit::require(x_ptr == nullptr && ids == nullptr && sample_x == 0 && channel_x == 0 && stride_row == 2*ncols2);
+    // retrANSMIT: select the compressed matrix before opening its streams.
+    static_assert(std::is_same_v<T, nv_bfloat16>, "retrANSMIT supports contiguous BF16 weights");
+    retransmit::require(x_ptr == nullptr && sample_x == 0 && stride_row == 2*ncols2);
+    if constexpr (has_experts) {
+        retransmit::require(ids != nullptr && x_experts != nullptr && uint32_t(channel_x) < expert_count &&
+                            fusion.x_scale == nullptr && fusion.gate_scale == nullptr);
+        x_op = x_experts[channel_x];
+        if constexpr (has_fusion) {
+            if (gate_experts != nullptr) {
+                gate_op = gate_experts[channel_x];
+                retransmit::require(gate_op.view.payload != nullptr);
+            }
+        }
+    } else {
+        retransmit::require(ids == nullptr && channel_x == 0);
+    }
     y   += int64_t(sample_y)  *stride_sample_y   + int64_t(channel_y)  *stride_channel_y;
     dst += int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
     if constexpr (is_multi_token_id) {
@@ -514,13 +529,14 @@ cudaError_t launch(const mmvf_weights & x, const mmvf_operand & gate, const ggml
         cfg.numAttrs = 1;
         const cudaError_t err = cudaLaunchKernelEx(
             &cfg, kernel, nullptr, y, nullptr, fusion, dst, int(x.shape.k / 2), make_uint3(0, 0, 0), int(x.shape.k),
-            stride_col_y / 2, stride_col_dst, fastdiv_one(), 0, 0, 0, fastdiv_one(), 0, 0, 0, 0, x.operand, gate);
+            stride_col_y / 2, stride_col_dst, fastdiv_one(), 0, 0, 0, fastdiv_one(), 0, 0, 0, 0, x.operand, gate,
+            nullptr, nullptr, 0u);
         const cudaError_t last = cudaGetLastError();
         return err != cudaSuccess ? err : last;
     }
     kernel<<<block_nums, block_dims, nbytes_shared, stream>>>(
         nullptr, y, nullptr, fusion, dst, int(x.shape.k / 2), make_uint3(0, 0, 0), int(x.shape.k), stride_col_y / 2,
-        stride_col_dst, fastdiv_one(), 0, 0, 0, fastdiv_one(), 0, 0, 0, 0, x.operand, gate);
+        stride_col_dst, fastdiv_one(), 0, 0, 0, fastdiv_one(), 0, 0, 0, 0, x.operand, gate, nullptr, nullptr, 0);
     return cudaGetLastError();
 }
 
@@ -560,10 +576,86 @@ cudaError_t by_columns(const mmvf_weights & x, const mmvf_operand & gate, const 
     }
 }
 
+struct expert_launch {
+    const mmvf_experts & x;
+    const mmvf_operand * gate;
+    const ggml_cuda_mm_fusion_args_device & fusion;
+    const int32_t * ids;
+    const float * y;
+    float * dst;
+    dim3 grid;
+    uint3 channels_y;
+    int stride_col_y;
+    int stride_col_dst;
+    int stride_channel_y;
+    int stride_channel_dst;
+    int ids_stride;
+    cudaStream_t stream;
+    bool pdl;
+};
+
+template <int block_size, bool has_fusion, bool multi_token>
+cudaError_t launch_experts(const expert_launch & a) {
+    const dim3 block_dims(block_size, 1, 1);
+    const size_t shared = warp_size * sizeof(float) * (has_fusion ? 2 : 1);
+    const auto kernel = retransmit_mul_mat_vec_f<nv_bfloat16, float, 1, block_size, has_fusion, multi_token, float, true>;
+    const int k = int(a.x.shape.k);
+    const uint3 no_ratio = make_uint3(0, 0, 0);
+    const uint3 sample_ratio = fastdiv_one();
+    mmvf_operand unused{};
+    if (a.pdl) {
+        cudaLaunchAttribute attr{};
+        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr.val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = a.grid;
+        cfg.blockDim = block_dims;
+        cfg.dynamicSmemBytes = shared;
+        cfg.stream = a.stream;
+        cfg.attrs = &attr;
+        cfg.numAttrs = 1;
+        const cudaError_t err = cudaLaunchKernelEx(
+            &cfg, kernel, nullptr, a.y, a.ids, a.fusion, a.dst, k / 2, a.channels_y, k, a.stride_col_y / 2, a.stride_col_dst,
+            no_ratio, 0, a.stride_channel_y, a.stride_channel_dst, sample_ratio, 0, 0, 0, a.ids_stride, unused, unused,
+            a.x.operands, a.gate, a.x.count);
+        const cudaError_t last = cudaGetLastError();
+        return err != cudaSuccess ? err : last;
+    }
+    kernel<<<a.grid, block_dims, shared, a.stream>>>(
+        nullptr, a.y, a.ids, a.fusion, a.dst, k / 2, a.channels_y, k, a.stride_col_y / 2, a.stride_col_dst, no_ratio,
+        0, a.stride_channel_y, a.stride_channel_dst, sample_ratio, 0, 0, 0, a.ids_stride, unused, unused,
+        a.x.operands, a.gate, a.x.count);
+    return cudaGetLastError();
+}
+
+template <int block_size>
+cudaError_t launch_expert_variant(const expert_launch & a, bool has_fusion) {
+    if (a.grid.z > 1) {
+        return launch_experts<block_size, false, true>(a);
+    }
+    if (has_fusion) {
+        return launch_experts<block_size, true, false>(a);
+    }
+    return launch_experts<block_size, false, false>(a);
+}
+
+uint3 channel_divisor(uint32_t d) {
+    uint32_t shift = 0;
+    while ((1u << shift) < d) {
+        ++shift;
+    }
+    const uint32_t multiplier = uint32_t((uint64_t{1} << 32) * ((uint64_t{1} << shift) - d) / d + 1);
+    return make_uint3(multiplier, shift, d);
+}
+
+bool valid(const matrix_shape & shape) {
+    return shape.rows > 0 && shape.rows <= 0x7fffffffu && shape.k > 0 && shape.k <= 0x7fffffffu &&
+           shape.k % 2 == 0 && shape.threads == mmvf_block_size(shape.k);
+}
+
 bool valid(const mmvf_weights & w) {
     return w.operand.view.payload && w.operand.view.row_base && w.operand.view.group_offset &&
-           w.operand.view.residual && w.operand.lut && w.shape.rows > 0 && w.shape.k > 0 && w.shape.k % 2 == 0 &&
-           w.shape.k <= 0x7fffffffu && w.shape.rows <= 0x7fffffffu && w.shape.threads == mmvf_block_size(w.shape.k);
+           w.operand.view.residual && w.operand.lut && valid(w.shape);
 }
 
 } // namespace
@@ -612,6 +704,51 @@ cudaError_t mul_mat_vec(const mmvf_weights & x, const mmvf_fusion * fusion, cons
     }
     return by_columns(x, gate, args, has_fusion, columns, y, dst, int(stride_col_y), int(stride_col_dst), stream,
                       programmatic_launch);
+}
+
+cudaError_t mul_mat_vec_experts(const mmvf_experts & x, const mmvf_experts * gate, const float * x_bias,
+                                const float * gate_bias, ggml_glu_op glu_op, float glu_limit, const int32_t * ids,
+                                const float * y, float * dst, uint32_t ncols_dst, uint32_t nchannels_y,
+                                uint32_t nchannels_dst, uint32_t stride_col_y, uint32_t stride_col_dst,
+                                uint32_t stride_channel_y, uint32_t stride_channel_dst, uint32_t ids_stride,
+                                cudaStream_t stream, bool programmatic_launch) {
+    const bool has_fusion = gate || x_bias || gate_bias;
+    if (!x.operands || x.count == 0 || !valid(x.shape) || !ids || !y || !dst ||
+        ncols_dst == 0 || ncols_dst > mmvf_max_columns || (has_fusion && ncols_dst != 1) ||
+        nchannels_dst == 0 || nchannels_dst > 65535 || nchannels_y == 0 || nchannels_y > nchannels_dst ||
+        stride_channel_y < x.shape.k || stride_channel_y % 2 != 0 || stride_channel_y > 0x7fffffffu ||
+        stride_channel_dst < x.shape.rows || stride_channel_dst > 0x7fffffffu ||
+        stride_col_y % 2 != 0 || stride_col_y < uint64_t(nchannels_y - 1) * stride_channel_y + x.shape.k ||
+        stride_col_dst < uint64_t(nchannels_dst - 1) * stride_channel_dst + x.shape.rows ||
+        ids_stride < nchannels_dst || uint64_t(ncols_dst) * stride_col_y > 0x7fffffffu ||
+        uint64_t(ncols_dst) * stride_col_dst > 0x7fffffffu || uint64_t(ncols_dst) * ids_stride > 0x7fffffffu) {
+        return cudaErrorInvalidValue;
+    }
+    if (gate && (!gate->operands || gate->count != x.count || gate->shape.rows != x.shape.rows ||
+                 gate->shape.k != x.shape.k || gate->shape.threads != x.shape.threads)) {
+        return cudaErrorInvalidValue;
+    }
+
+    ggml_cuda_mm_fusion_args_device fusion{};
+    fusion.x_bias = x_bias;
+    fusion.gate_bias = gate_bias;
+    fusion.glu_op = glu_op;
+    fusion.glu_limit = glu_limit;
+    const expert_launch args{x, gate ? gate->operands : nullptr, fusion, ids, y, dst,
+                             dim3(x.shape.rows, nchannels_dst, ncols_dst), channel_divisor(nchannels_y), int(stride_col_y),
+                             int(stride_col_dst), int(stride_channel_y), int(stride_channel_dst), int(ids_stride),
+                             stream, programmatic_launch};
+    switch (x.shape.threads) {
+        case 32: return launch_expert_variant<32>(args, has_fusion);
+        case 64: return launch_expert_variant<64>(args, has_fusion);
+        case 96: return launch_expert_variant<96>(args, has_fusion);
+        case 128: return launch_expert_variant<128>(args, has_fusion);
+        case 160: return launch_expert_variant<160>(args, has_fusion);
+        case 192: return launch_expert_variant<192>(args, has_fusion);
+        case 224: return launch_expert_variant<224>(args, has_fusion);
+        case 256: return launch_expert_variant<256>(args, has_fusion);
+        default: return cudaErrorInvalidValue;
+    }
 }
 
 } // namespace retransmit
