@@ -32,7 +32,7 @@ struct encoded_matrix {
 };
 
 inline encoded_view view_of(const encoded_matrix & m) {
-    return encoded_view{m.payload, m.row_base, m.group_offset, m.residual};
+    return encoded_view{m.payload, m.row_base, m.group_offset, m.residual, m.payload_words};
 }
 
 // Encodes one matrix with a model built for it by build_model. Host code only allocates memory,
