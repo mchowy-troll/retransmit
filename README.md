@@ -1,52 +1,182 @@
 # retrANSMIT
 
-Lossless BF16 weight compression reduces GPU weight memory by 31% for Qwen3.5-4B, 32% for Apertus-8B, 32% for Gemma 4 12B, and 29% for Mellum 12B.
+**Lossless BF16 weight compression for GPU inference in llama.cpp.**
 
-## What it is
+**retrANSMIT reduces the GPU memory required to store BF16 model weights by approximately 30%, without quantization or loss of precision.**
 
-retrANSMIT provides lossless compression of BF16 weights for llama.cpp on NVIDIA GPUs. Eligible weights stay compressed in VRAM. During token generation, threads decode the weights they need inside the original llama.cpp matrix-vector kernel. During prompt processing, the CUDA backend decodes rows into a buffer of at most 64 MiB and multiplies them with cuBLAS.
+Model weights are **compressed on the GPU during model loading and remain compressed in VRAM throughout inference**. 
+Custom CUDA kernels reconstruct the original BF16 values as they are needed for computation.
 
-## Results
+Every bit of every compressed weight is preserved.
 
-Measured with llama.cpp b12900, CUDA 13.5, and the RTX 5090 and RTX 5060 Ti. Paired values show **vanilla → compressed**. Throughput is the median of three interleaved runs. Total GPU memory is peak MiB, with savings in decimal GB; RTX 5060 Ti figures include desktop usage.
+A model with 24 GB of BF16 weights requires approximately 17 GB of GPU memory to store those weights with retrANSMIT enabled.
 
-| Model / GPU | GPU weights (MiB) | Weights reduction | TG128 (tok/s) | PP512 (tok/s) | PP2048 (tok/s) | Total GPU memory used (weights + KV cache + buffers), PP512/TG128 | Total GPU memory used (weights + KV cache + buffers), PP2048 |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Qwen3.5-4B / RTX 5090 | 8023.67 → 5539.58 | −31% | 162.98 → 114.32 | 17499.08 → 13548.37 | 18147.90 → 16905.87 | 9290 → 7140 (2.25 GB saved) | 10876 → 8740 (2.24 GB saved) |
-| Apertus-8B-Instruct-2509 / RTX 5090 | 14337.05 → 9704.86 | −32% | 99.30 → 69.32 | 11716.45 → 8159.11 | 11300.77 → 9984.63 | 15382 → 10902 (4.70 GB saved) | 16508 → 12028 (4.70 GB saved) |
-| Gemma 4 12B IT / RTX 5090 | 22712.94 → 15497.71 | −32% | 61.59 → 44.15 | 7143.31 → 4901.03 | 6964.87 → 5828.46 | 24118 → 17670 (6.76 GB saved) | 26302 → 19858 (6.76 GB saved) |
-| Mellum 2.1 12B-A2.5B Thinking / RTX 5090 | 22750.28 → 16163.93 | −29% | 245.85 → 163.02 | 10118.65 → 5856.59 | 11998.93 → 10084.92 | 23706 → 18252 (5.72 GB saved) | 24728 → 19272 (5.72 GB saved) |
-| Qwen3.5-4B / RTX 5060 Ti | 8023.67 → 5539.58 | −31% | 46.32 → 34.68 | 4685.08 → 3551.51 | 4394.90 → 4116.47 | 11896 → 9863 (2.13 GB saved) | 13403 → 11444 (2.05 GB saved) |
+- Lossless, bit-exact BF16 weight compression.
+- No quantization or reduction in weight precision.
+- On-the-fly decompression integrated into CUDA compute kernels.
+- No need to store a full decompressed copy of the weights in VRAM.
+- Standard BF16 GGUF files - no offline conversion required.
+- Support for dense and Mixture-of-Experts (MoE) models.
+- Integration with llama.cpp.
 
-TG128 measures generation of 128 tokens. PP512 and PP2048 measure prompt processing at the indicated token counts.
+## How it works
 
-The totals include the conversation's KV cache and working buffers; during model loading, retrANSMIT uses at most the model weights plus 64 MiB of temporary GPU memory.
+retrANSMIT changes how model weights are stored and accessed on the GPU, rather than changing their numerical representation.
 
-## Correctness
+The process consists of three stages: lossless compression during model loading, storage in compressed form in GPU memory, and on-the-fly decoding during inference.
 
-Generation logits were bit-identical to vanilla llama.cpp for the tested dense models (Qwen, Apertus, and Gemma). For Mellum, the logits were bit-identical to a reference using the original llama.cpp vector kernel. Vanilla llama.cpp uses that vector kernel for BF16 experts only with BF16 activations.
+![How retrANSMIT works](docs/how-it-works.png)
 
-Perplexity measures how well the model predicts text (lower is better); differences come from cuBLAS summing in a different order when weights are decoded in chunks, and the weights themselves are lossless.
+### 1. Lossless BF16 compression
 
-Perplexity was within 0.5% of vanilla in all five configurations:
+A BF16 value consists of 16 bits:
 
-| Model / GPU | Perplexity (vanilla → compressed) | Absolute relative difference |
-|---|---:|---:|
-| Qwen3.5-4B / RTX 5090 | 8.4088 → 8.4088 | 0% |
-| Apertus / RTX 5090 | 10.6250 → 10.6241 | 0.0085% |
-| Gemma / RTX 5090 | 86.8742 → 87.3025 | 0.4930% |
-| Mellum / RTX 5090 | 7.1293 → 7.1121 | 0.2413% |
-| Qwen3.5-4B / RTX 5060 Ti | 8.4106 → 8.4106 | 0% |
+| Component | Bits | Storage |
+|---|---:|---|
+| Sign | 1 | Unchanged |
+| Exponent | 8 | Entropy-coded |
+| Mantissa | 7 | Unchanged |
+
+The exponent distribution of neural network weights is generally non-uniform, making it suitable for entropy coding.
+
+retrANSMIT separates the exponent bits from the sign and mantissa bits and encodes pairs of exponents using range Asymmetric Numeral Systems (rANS).
+
+A separate entropy model is constructed for each weight matrix:
+
+- The 128 most frequent exponent pairs are assigned individual symbols.
+- Less frequent pairs are represented using an escape symbol and encoded with a separate single-exponent model.
+- Sign and mantissa bits are stored unchanged.
+
+For MoE weight tensors, each expert matrix is compressed independently.
+
+The compressed representation consists of the encoded exponent streams, unmodified sign and mantissa bits, indexing metadata, and a decoding lookup table.
+
+Decoding reconstructs the original 16-bit BF16 representation exactly. No rounding, approximation, or quantization is involved.
+
+### 2. Model loading and GPU storage
+
+retrANSMIT works directly with standard BF16 GGUF models through the llama.cpp model loader.
+
+When compression is enabled, eligible BF16 weight matrices destined for the CUDA backend are compressed during loading.
+
+Each matrix is processed on the GPU in three passes:
+
+1. **Histogram and model construction.** CUDA kernels analyze the distribution of exponent pairs and construct the rANS entropy model.
+2. **Encoded size calculation.** The encoder determines the size and layout of the compressed streams.
+3. **Encoding and packing.** CUDA kernels encode the exponent pairs and write the final compressed representation.
+
+The original weights are transferred from host memory to the GPU in portions of approximately 8 MiB. The same temporary buffer is reused across the three passes.
+
+The entire uncompressed matrix does not need to be resident on the GPU at any point during compression. Temporary device memory used for compression is limited to 64 MiB per tensor.
+
+Once compression is complete, temporary allocations are released. Only the compressed representation and the metadata required for decoding remain in VRAM.
+
+The original GGUF file is not modified.
+
+### 3. On-the-fly decoding during inference
+
+retrANSMIT uses two CUDA execution paths depending on the size of the matrix multiplication.
+
+#### Token generation - fused decoding and matrix-vector multiplication
+
+During token generation, retrANSMIT uses a modified version of the llama.cpp CUDA matrix-vector multiplication kernel.
+
+Rather than loading raw BF16 weights from GPU memory, the kernel:
+
+1. Reads the compressed exponent streams and the corresponding sign and mantissa bits.
+2. Decodes exponent pairs using the rANS lookup table.
+3. Reconstructs the original BF16 weights.
+4. Immediately uses the reconstructed values in the matrix-vector multiplication.
+
+Each CUDA warp processes 32 independent rANS streams, one per thread.
+
+Decoding is fused into the computation kernel. The reconstructed weights are consumed directly by the computation without writing a decompressed weight matrix back to global GPU memory.
+
+This path is also used for supported multiplications with up to eight activation columns.
+
+#### Prompt processing - row decoding and cuBLAS
+
+Larger matrix multiplications, typically encountered during prompt processing, use a separate CUDA row-decoding kernel followed by cuBLAS.
+
+1. The decoding kernel reconstructs a portion of the weight matrix into a temporary BF16 buffer.
+2. cuBLAS performs matrix multiplication using the decoded weights.
+3. The buffer is reused for subsequent portions of the matrix.
+
+The temporary weight decoding buffer is limited to 64 MiB, independently of the total matrix size.
+
+This allows retrANSMIT to use cuBLAS for larger matrix multiplications while keeping the persistent weight representation compressed.
+
+Both execution paths also support eligible MoE expert matrices.
+
+## GPU memory savings
+
+![Weight memory reduction](docs/memory-savings.png)
+
+| Model | Original weights | Compressed weights | Memory saved |
+|---|---:|---:|---:|
+| Qwen3.5-4B | 8.4 GB | 5.8 GB | 2.6 GB (31%) |
+| Apertus-8B | 15.0 GB | 10.2 GB | 4.9 GB (32%) |
+| Gemma 4 12B | 23.8 GB | 16.3 GB | 7.6 GB (32%) |
+| Mellum 2.1 12B (MoE) | 23.9 GB | 16.9 GB | 6.9 GB (29%) |
+
+Weights and savings are rounded separately to the nearest 0.1 GB.
+
+These figures describe memory used for model weights, not total inference VRAM usage. KV cache, activations, compute buffers, and other runtime allocations are separate.
+
+## Inference performance
+
+Measured on an NVIDIA GeForce RTX 5090.
+
+Performance is expressed as a percentage of standard llama.cpp throughput with compression disabled. Higher is better; 100% represents the uncompressed baseline.
+
+| Model | Token generation | Prompt 512 | Prompt 2048 |
+|---|---:|---:|---:|
+| Qwen3.5-4B | 70% | 77% | 93% |
+| Apertus-8B | 70% | 70% | 88% |
+| Gemma 4 12B | 72% | 69% | 84% |
+| Mellum 2.1 12B (MoE) | 66% | 58% | 84% |
+
+Lossless compression introduces additional GPU computation for weight decoding.
+
+In the tested models:
+
+- Weight memory usage is reduced by 29–32%.
+- Token generation retains 66–72% of the original throughput.
+- Processing a 512-token prompt retains 58–77% of the original throughput.
+- Processing a 2048-token prompt retains 84–93% of the original throughput.
+
+Model loading also takes longer because the weights must be compressed before inference begins. The additional loading time is a few seconds for most tested models and approximately 40 seconds for Mellum.
+
+The trade-off is reduced GPU memory consumption in exchange for compression and decoding overhead, rather than reduced weight precision.
+
+## Numerical correctness
+
+retrANSMIT is a lossless compression system, not a quantization method.
+
+The decoded weights are bit-for-bit identical to the original BF16 weights. The codec preserves all exponent, sign, and mantissa bits.
+
+In token generation tests, the tested dense models produced identical generated text to standard llama.cpp.
+
+Bit-exact weight reconstruction should be distinguished from bit-exact inference results across all execution paths, since different floating-point computation paths may introduce differences in arithmetic results.
 
 ## Requirements
 
-- Linux, Git, CMake, and the CUDA 13.x toolkit.
-- NVIDIA GPU with compute capability 12.0 (`sm_120a`). Other architectures were not tested.
+- Linux.
+- Git and CMake.
+- CUDA 13.x toolkit.
+- NVIDIA GPU with compute capability 12.0 (`sm_120a`).
 - A BF16 GGUF model.
+- llama.cpp b12900.
+
+Other GPU architectures have not been tested.
 
 ## Build
 
-The patch is for a clean llama.cpp b12900 checkout. Replace `/path/to/retransmit` with the path to your retrANSMIT checkout.
+retrANSMIT is integrated into llama.cpp through a patch to its CUDA backend and model-loading infrastructure.
+
+The included patch targets a clean llama.cpp b12900 checkout.
+
+Replace `/path/to/retransmit` with the path to your retrANSMIT checkout.
 
 ```sh
 cd llama.cpp
@@ -58,19 +188,66 @@ cmake --build build --config Release -j
 
 ## Usage
 
-Add `--compression on` to `llama-cli`, `llama-server`, or `llama-bench`. Without the flag, compression is off by default.
+Compression is disabled by default.
+
+Use `--compression on` to enable lossless weight compression when loading a model.
+
+### Interactive inference
+
+```sh
+./build/bin/llama-cli -m model-BF16.gguf --compression on
+```
+
+### Inference server
+
+```sh
+./build/bin/llama-server -m model-BF16.gguf --compression on
+```
+
+### Benchmarking
+
+Compare inference with and without compression:
+
+```sh
+./build/bin/llama-bench -m model-BF16.gguf --compression off,on
+```
+
+### Environment variable
+
+For `llama-cli` and `llama-server`, compression can also be enabled through:
+
+```sh
+export LLAMA_ARG_COMPRESSION=on
+```
+
+An explicit command-line compression flag overrides the environment variable.
 
 ## Limitations
 
-- Compression applies to eligible BF16 weights on CUDA only. Other weight types are unchanged. The input token embedding table is kept by llama.cpp in system RAM, not on the GPU, so it is left unchanged; the GPU copy used as the output layer is compressed.
-- With compression enabled, `--split-mode row` and `--split-mode tensor` are unsupported. `--split-mode layer` is supported.
-- Loading takes longer. Median startup-to-ready times on RTX 5090 were 0.782 → 3.424 s (Qwen), 1.138 → 4.059 s (Apertus), 1.715 → 6.554 s (Gemma), and 1.615 → 43.145 s (Mellum). On RTX 5060 Ti, Qwen took 1.759 → 6.604 s.
-- Compared with vanilla across the measured configurations, TG128 throughput fell by 25–34%, PP512 by 23–42%, and PP2048 by 6–16%. See the results table for absolute values.
+Compression applies only to eligible BF16 weights assigned to the CUDA backend.
 
-## How it works
+- Other weight types remain unchanged.
+- The input token embedding table is kept by llama.cpp in system RAM and is not compressed. The GPU copy used as the output layer is compressed.
+- KV cache and activations are not compressed by retrANSMIT.
+- `--split-mode layer` is supported.
+- `--split-mode row` and `--split-mode tensor` are unsupported when compression is enabled.
+- The current implementation targets supported CUDA matrix multiplication paths and is not a general-purpose compressed tensor backend.
 
-Each BF16 weight is split into its exponent and the remaining bits. Pairs of exponents are encoded with rANS using one model per matrix: the 128 most frequent pairs have their own symbols, and other pairs use an escape symbol. The remaining BF16 bits are stored unchanged. Each warp has 32 streams laid out for the threads of the original kernel.
+## Source code
 
-## License and attribution
+| Directory | Description |
+|---|---|
+| `src/core/` | BF16 representation, rANS entropy model, encoding, decoding, and compressed stream format. |
+| `src/kernels/` | CUDA matrix-vector multiplication kernels with integrated weight decoding. |
+| `src/integration/` | Chunked weight compression, GPU memory management, and expert matrix support. |
+| `patches/` | Integration with the llama.cpp CUDA backend and model loader. |
+| `tests/` | Codec, decoding, computation kernel, and integration tests. |
 
-MIT, by [Marcin Gluziński](https://github.com/mchowy-troll). See [LICENSE](LICENSE) and the [DietGPU](LICENSES/DietGPU.txt) and [llama.cpp/ggml](LICENSES/llama.cpp.txt) notices in `LICENSES/`.
+## License
+
+MIT, by [Marcin Gluziński](https://github.com/mchowy-troll).
+
+The separation of BF16 exponents from sign and mantissa bits follows the approach used in DietGPU. 
+The fused matrix-vector multiplication kernel is based on the llama.cpp CUDA implementation.
+
+See [LICENSE](LICENSE) and the [DietGPU](LICENSES/DietGPU.txt) and [llama.cpp/ggml](LICENSES/llama.cpp.txt) notices in `LICENSES/`.
