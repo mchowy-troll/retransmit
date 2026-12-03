@@ -170,6 +170,15 @@ Bit-exact weight reconstruction should be distinguished from bit-exact inference
 
 Other GPU architectures have not been tested.
 
+## Prebuilt binaries
+
+Every GitHub release includes two downloads in its assets:
+
+- a ready-to-use build of llama.cpp with retrANSMIT integrated, for Linux x64 and NVIDIA RTX 50-series GPUs (compute capability 12.0);
+- the matching CUDA runtime libraries, as a separate archive.
+
+Extract both archives into the same directory and run the programs from there, for example `./llama-server -m model-BF16.gguf --compression on`. No compilation is needed.
+
 ## Build
 
 retrANSMIT is integrated into llama.cpp through a patch to its CUDA backend and model-loading infrastructure.
