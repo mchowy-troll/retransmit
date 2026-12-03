@@ -177,7 +177,7 @@ Every GitHub release includes two downloads in its assets:
 - a ready-to-use build of llama.cpp with retrANSMIT integrated, for Linux x64 and NVIDIA RTX 50-series GPUs (compute capability 12.0);
 - the matching CUDA runtime libraries, as a separate archive.
 
-Extract both archives into the same directory and run the programs from there, for example `./llama-server -m model-BF16.gguf --compression on`. No compilation is needed.
+Extract both archives into the same directory and run the programs from there, for example `./llama-server -m model-BF16.gguf --compression on`. No compilation is needed. The prebuilt binaries require an NVIDIA driver that supports CUDA 13.5.
 
 ## Build
 
